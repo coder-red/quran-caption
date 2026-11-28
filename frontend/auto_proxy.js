@@ -6,16 +6,14 @@
  *
  * Now the picked file goes straight to the caption engine over the same
  * origin (/engine/media/..., a small reverse proxy forwards only those
- * routes), sliced into 4MB pieces addressed by absolute offset. Streamlit
+ * routes), sliced into 8MB pieces addressed by absolute offset. Streamlit
  * only ever receives a tiny .qcap carrier (JSON) describing the file, so
  * neither process ever holds the clip in memory and the upload is limited
  * only by the user's connection.
  *
- * Soundtrack-first: for media files the browser also extracts a small Opus
- * soundtrack (opus_proxy.js) and uploads THAT first, so captions can start
- * while the picture is still on its way. If anything about extraction is
- * unavailable or fails, the engine aligns on the raw upload instead —
- * ffmpeg decodes it server-side, just later.
+ * The picture upload runs immediately, alongside extraction of a small Opus
+ * soundtrack (opus_proxy.js) that lets captions start before the picture
+ * lands. If extraction fails, the engine aligns on the raw upload instead.
  *
  * Fallback: if the /engine route answers 404/fails (plain local dev without
  * the proxy), the picked file goes through Streamlit's uploader exactly as
@@ -32,7 +30,15 @@
   // Decoding holds the whole clip as PCM; 40 minutes stereo at 16 kHz is
   // ~300 MB, past which mobile browsers start to die.
   var MAX_PROXY_SECONDS = 2400;
-  var CHUNK_BYTES = 4 * 1024 * 1024;
+  var CHUNK_BYTES = 8 * 1024 * 1024;
+  // A free host can restart the engine child mid-transfer (OOM / deploy). The
+  // embedded proxy then answers 502/503 while it comes back, and the engine's
+  // partial file is gone — the uploader must retry the slice long enough for
+  // the restart, get a 409 on the next slice, and start over from offset 0.
+  // Four fast attempts (the old behaviour) gave up and left the user staring
+  // at "The upload stopped — please pick the file again" on the live site.
+  var BOOT_RETRIES = 20;
+  var BOOT_STATUSES = { 502: true, 503: true, 504: true };
   // Server-side cap is authoritative (Python enforces it too, and the engine
   // answers 413); the app tells us its configured cap via this global.
   var DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
@@ -99,10 +105,11 @@
   // Stream a file to the engine in CHUNK_BYTES slices addressed by absolute
   // offset. Each slice is retried a few times; a dropped connection just
   // re-sends that slice at the same offset, never corrupts the file.
-  async function streamToEngine(file, mediaId, ext, onProgress) {
+  async function streamToEngine(file, mediaId, ext, onProgress, onBoot) {
     var total = file.size;
     var offset = 0;
     var restarts = 0;
+    var boot = 0;
     while (offset < total) {
       var end = Math.min(total, offset + CHUNK_BYTES);
       var slice = file.slice(offset, end);
@@ -115,19 +122,35 @@
             headers: { 'Content-Type': 'application/octet-stream' },
             body: slice,
           });
-          if (resp.ok) { break; }
+          if (resp.ok) {
+            boot = 0;  // a healthy slice closes the previous outage budget
+            break;
+          }
           if (resp.status === 413) { throw new Error('file exceeds the server limit'); }
           // 409 means the engine's copy is behind or ahead of us;
           // restart the whole transfer from zero.
           if (resp.status === 409) {
             restarts += 1;
             if (restarts > 2) { throw new Error('the server rejected the upload'); }
+            boot = 0;  // the engine answered, so it is back; start fresh
             offset = -1;
             break;
+          }
+          if (BOOT_STATUSES[resp.status]) {
+            boot += 1;
+            if (boot > BOOT_RETRIES) {
+              var err = new Error('caption engine is still starting (HTTP ' + resp.status + ')');
+              err.__qcapBoot = true;
+              throw err;
+            }
+            if (onBoot) { onBoot(boot); }
+            await sleep(2000);
+            continue;
           }
           attempt += 1;
           if (attempt >= 4) { throw new Error('upload failed (HTTP ' + resp.status + ')'); }
         } catch (e) {
+          if (e && e.__qcapBoot) { throw e; }
           attempt += 1;
           if (attempt >= 4) { throw e; }
         }
@@ -145,8 +168,11 @@
     // pass here — otherwise uploads would 404 instead of falling back to
     // the legacy path. A fresh instance spawns the engine lazily, so the
     // first pings may fail while it boots; allow a short retry window.
+    // A cold engine needs longer than 10 s to import the caption stack on a
+    // 0.1-core host; the old 4-ping window dropped picks into the legacy
+    // whole-file upload (slow/OOM) on the live service.
     var tries = Number(window.__qcapEnginePingRetries != null
-                       ? window.__qcapEnginePingRetries : 4) + 1;
+                       ? window.__qcapEnginePingRetries : 12) + 1;
     function ping() {
       return fetch('/engine/media/ping', { method: 'GET' })
         .then(function (r) { return r.ok ? r.json() : null; })
@@ -227,7 +253,7 @@
 
     if (f.size > maxBytes()) {
       window.__qcapSource = null;
-      note('This file is too large — the limit is ' + fmtSize(maxBytes()) + '.', true);
+      note('Max ' + fmtSize(maxBytes()), true);
       hand(input, makeCarrier({
         media_id: uid(), name: f.name || 'clip', type: f.type || '',
         size: f.size, is_video: isVid, too_large: true,
@@ -235,13 +261,13 @@
       return;
     }
 
-    note('Sending your file to the caption engine …');
+    note('Uploading…');
 
     engineAvailable().then(function (ok) {
       if (!ok) {
         // Plain local dev (no proxy in front): the only path that works is
         // Streamlit's own uploader, exactly as before.
-        note('Direct upload unavailable here — sending the file through the app.', true);
+        note('Standard upload', true);
         window.__qcapSource = f;
         hand(input, f);
         return;
@@ -252,26 +278,30 @@
       var rawStarted = false;
       var carrierHanded = false;
 
-      // The raw bytes are needed for the burn-in render, not for captions.
-      // They go after the soundtrack so the soundtrack gets the whole pipe:
-      // captions start seconds sooner. The exception is when there is no
-      // soundtrack path at all — then the raw upload goes immediately.
+      // The picture upload starts NOW, in parallel with the soundtrack
+      // extraction below. Waiting for extraction first added 38 s of dead
+      // time on an 81 MB clip (measured live) and grows with file size —
+      // the transfer itself was only ~1 MB/s after that. The two uploads
+      // share the uplink, but overlapping them removes the dead time.
       function startRaw() {
         if (rawStarted) { return; }
         rawStarted = true;
         streamToEngine(f, rawId, rawExt, function (o, t) {
           if (seq !== pickSeq) { return; }
           if (carrierHanded && o >= t) {
-            note('Video uploaded — ready to render.');
+            note('Video ready');
             return;
           }
-          note('The picture is still uploading … ' + Math.floor((o * 100) / t) + '%');
+          note('Video ' + Math.floor((o * 100) / t) + '%');
+        }, function () {
+          if (seq === pickSeq) { note('Reconnecting…'); }
         }).catch(function () {
           if (seq === pickSeq) {
-            note('The upload stopped — please pick the file again.', true);
+            note('Upload failed — pick again', true);
           }
         });
       }
+      startRaw();
 
       function deliverCarrier(alignId) {
         if (seq !== pickSeq || carrierHanded) { return; }
@@ -289,8 +319,6 @@
         && window.QcapProxy;
 
       if (!extractable) {
-        // No soundtrack detour: raw upload starts now and carries the captions.
-        startRaw();
         deliverCarrier(rawId);
         return;
       }
@@ -303,25 +331,18 @@
         var pf = new File([res.file], baseOf(f.name) + '.audio.ogg', { type: 'audio/ogg' });
         return streamToEngine(pf, aid, '.ogg', function (o, t) {
           if (seq === pickSeq) {
-            note('Sending the soundtrack … ' + Math.floor((o * 100) / t) + '%');
+            note('Audio ' + Math.floor((o * 100) / t) + '%');
           }
+        }, function () {
+          if (seq === pickSeq) { note('Reconnecting…'); }
         }).then(function () { return aid; });
       }).then(function (aid) {
         if (seq !== pickSeq) { return; }
-        if (!aid) {
-          // Extraction produced nothing: captions must use the raw file.
-          note('Could not extract the audio — captions will use the file itself.', true);
-          startRaw();
-          deliverCarrier(rawId);
-          return;
-        }
-        note('Soundtrack sent — captions can start. The rest uploads now.');
+        note('Audio ready');
         deliverCarrier(aid);
-        startRaw();
       }).catch(function () {
         if (seq !== pickSeq) { return; }
-        note('Could not extract the audio — captions will use the file itself.', true);
-        startRaw();
+        note('Using the file', true);
         deliverCarrier(rawId);
       });
     });

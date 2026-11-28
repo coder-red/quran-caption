@@ -123,6 +123,7 @@ SURAH_NAMES = [
 
 _ayah_texts: dict[str, str] | None = None
 _english_texts: dict[str, str] | None = None
+_word_glosses: dict[str, list[str]] | None = None
 
 
 def load_ayah_texts() -> dict[str, str]:
@@ -153,6 +154,28 @@ def load_english_texts() -> dict[str, str]:
     else:
         _english_texts = {}
     return _english_texts
+
+
+def load_word_glosses() -> dict[str, list[str]]:
+    """One English gloss per canon word, in canon order.
+
+    Source: the Quran.com word-by-word dataset (QuranWBW). Used only as an
+    alignment KEY — the displayed translation is quran_en.json — because it
+    tells the caption code which English words belong to which Arabic word.
+    Ayahs whose word split differs from our canon are absent (fallback)."""
+    global _word_glosses
+    if _word_glosses is not None:
+        return _word_glosses
+
+    filepath = os.path.join(os.path.dirname(__file__), "quran_wbw.json")
+    if os.path.exists(filepath):
+        with open(filepath, encoding="utf-8") as f:
+            data = json.load(f)
+        data.pop("_meta", None)
+        _word_glosses = data
+    else:
+        _word_glosses = {}
+    return _word_glosses
 
 
 def get_ayah_text(surah: int, ayah: int) -> str | None:

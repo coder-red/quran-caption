@@ -19,6 +19,8 @@ from backend.segmenter import (
     WORD_CUE_WORDS,
     _OPENER_RAW,
     _qud_retag_leading_opener,
+    _qud_breath_runs,
+    _qud_trim_silence_overhang,
     segments_from_qud_alignment,
 )
 from data.quran_text import _normalize, load_ayah_texts, load_english_texts
@@ -119,7 +121,7 @@ def test_split_pieces_of_one_ayah_advance_through_its_translation():
     shown = " ".join(c["text_en"] for c in a + b).split()
     assert shown == en[:len(shown)], shown
     # the second piece adds words instead of repeating the first clause
-    assert len(" ".join(c["text_en"] for c in b).split()) >= 4
+    assert len(" ".join(c["text_en"] for c in b).split()) >= 3
 
 
 def test_basmala_special_displays_1_1():
@@ -379,3 +381,153 @@ def test_align_impl_reports_qud_failure_when_no_fallback(monkeypatch):
                             QudUnavailable("rate limited")))
     out = m._align_impl(None, asr_backend="qud", media_path=wav)
     assert "QUD aligner failed" in getattr(out, "error", "")
+
+
+# ---------------------------------------------------------------------------
+# Cue English must be the translation of the words on screen. The ayah-level
+# translation is allocated across cues with the word-by-word glosses as the
+# alignment key (data/quran_wbw.json); proportional word counts alone jumped
+# across clauses (Al-Mulk 67:8 showed "Every time" over "ٱلْغَيۡظِ").
+# ---------------------------------------------------------------------------
+
+def _cues_of(segments, needle):
+    return [c for c in segments if needle and needle in c["text_ar"]]
+
+
+def test_english_within_a_cue_is_the_translation_of_its_arabic():
+    qs = [_qseg(67, 8, 1, 3, t0=0.0), _qseg(67, 8, 4, 4, t0=3.0),
+          _qseg(67, 8, 5, 7, t0=5.0), _qseg(67, 8, 8, 10, t0=9.0),
+          _qseg(67, 8, 11, 13, t0=13.0)]
+    segments, _ = segments_from_qud_alignment(qs, [], [])
+    rage = _cues_of(segments, "ٱلۡغَيۡظِ")
+    assert rage, "the rage cue must exist"
+    assert "rage" in rage[0]["text_en"], rage[0]["text_en"]
+    assert "Every" not in rage[0]["text_en"], rage[0]["text_en"]
+    every = _cues_of(segments, "كُلَّمَآ")
+    assert every and every[0]["text_en"].startswith("Every time"), every
+
+
+def test_english_reordering_is_not_misplaced():
+    """67:9 recites "... Allah has not sent ...", whose translation says
+    "They will say, 'Yes, a warner had come to us ...'" — the first cue must
+    show the start of the sentence, not swallow a later phrase."""
+    qs = [_qseg(67, 9, 1, 3, t0=0.0), _qseg(67, 9, 4, 6, t0=3.0),
+          _qseg(67, 9, 7, 9, t0=6.0), _qseg(67, 9, 10, 12, t0=9.0),
+          _qseg(67, 9, 13, 15, t0=12.0), _qseg(67, 9, 16, 18, t0=15.0)]
+    segments, _ = segments_from_qud_alignment(qs, [], [])
+    first = segments[0]["text_en"]
+    assert first.startswith("They will say"), first
+    assert "warner" not in first, first
+
+
+def test_every_ayah_cue_has_english_and_none_ends_dangling():
+    """Whole Al-Mulk through the QUD path: every cue carries some English,
+    the cues of an ayah read as its complete translation in order, and no cue
+    is left ending on "the"/"of"/"and"."""
+    from backend.segmenter import _EN_DANGLING
+
+    qs, t0 = [], 0.0
+    for a in range(1, 15):
+        n = len(load_ayah_texts()[f"67:{a}"].split())
+        qs.append(_qseg(67, a, 1, n, t0=t0))
+        t0 += n * 0.8 + 1.0
+    segments, _ = segments_from_qud_alignment(qs, [], [])
+    texts_en = load_english_texts()
+    for ayah in range(1, 15):
+        cues = [c for c in segments if c["surah"] == 67 and c["ayah"] == ayah]
+        assert cues
+        for cue in cues:
+            assert cue["text_en"].strip(), cue
+        shown = " ".join(c["text_en"] for c in cues).split()
+        expected = texts_en[f"67:{ayah}"].split()
+        assert shown == expected, (ayah, shown, expected)
+        for cue in cues[:-1]:
+            last = cue["text_en"].split()[-1].strip(".,;:!?\"'“”‘’()[]").lower()
+            assert last not in {"the", "a", "an", "of", "and", "or", "but"},                 cue["text_en"]
+
+
+def test_repeat_shows_the_same_english_both_times():
+    first = _qseg(67, 8, 4, 4, t0=100.0)
+    again = _qseg(67, 8, 4, 4, t0=110.0)
+    segments, _ = segments_from_qud_alignment([first, again], [], [])
+    assert len(segments) == 2
+    assert segments[0]["text_en"] == segments[1]["text_en"]
+    assert "rage" in segments[0]["text_en"]
+    assert "Every" not in segments[0]["text_en"]
+
+
+def test_gloss_data_aligns_with_canon_everywhere_it_is_used():
+    from data.quran_text import load_word_glosses
+
+    canon = load_ayah_texts()
+    gloss = load_word_glosses()
+    assert len(gloss) > 6000
+    for key, words in gloss.items():
+        assert key in canon, key
+        assert len(words) == len(canon[key].split()), key
+
+
+def test_missing_gloss_data_falls_back_to_a_complete_translation(monkeypatch):
+    import backend.segmenter as seg
+
+    monkeypatch.setattr(seg, "load_word_glosses", lambda: {})
+    qs = [_qseg(67, 8, 1, 3, t0=0.0), _qseg(67, 8, 4, 4, t0=3.0),
+          _qseg(67, 8, 5, 7, t0=5.0)]
+    segments, _ = segments_from_qud_alignment(qs, [], [])
+    shown = " ".join(c["text_en"] for c in segments).split()
+    expected = load_english_texts()["67:8"].split()
+    assert shown == expected[:len(shown)], shown
+    assert all(c["text_en"].strip() for c in segments)
+
+
+# ---------------------------------------------------------------------------
+# A VAD dip inside a QUD word is articulation, not a breath (2026-11-28 live
+# diagnosis). The Opus soundtrack the live host analyses measures a 0.42 s dip
+# at 39.646 that overlaps the word أَنَّهُم (QUD 40.09-41.52); trimming there
+# blanked 1.8 s of recited text. Measured dips: 39.646, 160.382, 306.174.
+# ---------------------------------------------------------------------------
+
+def test_qud_vad_dip_inside_a_word_is_not_a_breath():
+    words = [{"start": 38.65, "end": 40.09},
+             {"start": 40.09, "end": 41.52},
+             {"start": 305.645, "end": 307.275}]
+    runs = [(39.646, 40.066),   # 0.42 s dip while word 17 is still sounding
+            (45.662, 46.466),   # real breath between words
+            (306.174, 306.690)]  # 0.52 s dip while a word is sounding
+    assert _qud_breath_runs(runs, words) == [(45.662, 46.466)]
+    assert _qud_breath_runs(runs, []) == runs  # no word evidence: all dips are breaths
+
+
+def test_qud_real_breath_still_blanks_a_straddling_cue():
+    cue = {"start": 45.5, "end": 46.2}
+    out = _qud_trim_silence_overhang([cue], [(45.662, 46.466)])
+    assert out[0]["end"] == 45.662
+
+
+def test_qud_word_is_not_blanked_by_an_opus_dip():
+    """Real Al-Hashr 59:2:13-22 QUD word times, with the VAD runs measured on
+    the extracted Opus soundtrack the live service aligns. The dip at 39.646
+    must not cut the cue that carries word 18 (40.09-41.52)."""
+    t0 = 34.60
+    rel = [(0.320, 0.650), (0.650, 1.950), (1.950, 2.980),
+           (2.980, 4.050), (4.050, 5.490), (5.490, 6.920),
+           (6.920, 8.360), (8.360, 9.980), (9.980, 10.240),
+           (10.240, 11.050)]
+    qs = {
+        "kind": "quran", "ref_from": "59:2:13", "ref_to": "59:2:22",
+        "time_from": t0, "time_to": t0 + 11.050, "confidence": 0.976,
+        "words": [{"location": f"59:2:{13 + i}",
+                   "start": round(a, 3), "end": round(b, 3)}
+                  for i, (a, b) in enumerate(rel)],
+    }
+    sil = [(39.646, 40.066), (45.662, 46.466)]
+    segs, _ = segments_from_qud_alignment([qs], sil, [])
+    canon = load_ayah_texts()["59:2"].split()
+    word18 = canon[17]  # 59:2:18, QUD 40.09-41.52
+    carrying = [c for c in segs if word18 in c["text_ar"]]
+    assert carrying, f"{word18} was never shown: {[c['text_ar'] for c in segs]}"
+    assert max(c["end"] for c in carrying) >= 41.45, carrying
+    # No voiced stretch between 37.5 and the last word is left blank.
+    spans = sorted((c["start"], c["end"]) for c in segs)
+    gaps = [(a[1], b[0]) for a, b in zip(spans, spans[1:]) if b[0] > a[1] + 0.01]
+    assert not [g for g in gaps if 37.5 <= g[0] <= 45.7 and g[1] - g[0] > 0.4], gaps

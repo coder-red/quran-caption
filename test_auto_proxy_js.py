@@ -216,8 +216,8 @@ VIDEO_DRIVE = textwrap.dedent("""
         var rawCalls = uploads.filter(function (c) { return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
         assert(aidCalls.length >= 1, 'the soundtrack was streamed to the engine');
         assert(rawCalls.length >= 1, 'the raw video was streamed to the engine');
-        assert(__fetchCalls.indexOf(aidCalls[aidCalls.length - 1]) < __fetchCalls.indexOf(rawCalls[0]),
-               'the soundtrack stream finishes before the raw one starts');
+        assert(__fetchCalls.indexOf(rawCalls[0]) < __fetchCalls.indexOf(aidCalls[aidCalls.length - 1]),
+               'the picture upload starts before the soundtrack finishes');
         assert(window.__qcapSource && window.__qcapSource.name === 'recitation.mp4',
                'the picked file stays in memory for the Blob preview');
         console.log(JSON.stringify({ ok: true, align: doc.media_id, raw: doc.video_media_id,
@@ -408,6 +408,36 @@ PING_LATE_DRIVE = textwrap.dedent("""
     }, 4000);
 """)
 
+BOOT_RETRY_DRIVE = textwrap.dedent("""
+    // The free host restarts the engine child mid-transfer: the embedded
+    // proxy answers 502 while it boots. The slice must be retried, not
+    // abandoned with "please pick the file again".
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('clip.mp3', 'audio/mpeg', 3000000)];
+    var boot = 0;
+    __fetchBehavior = function (url) {
+      if (/\\/engine\\/media\\/ping/.test(url)) { return { ok: true, status: 200, json: { ok: true } }; }
+      if (/\\/upload/.test(url)) {
+        boot++;
+        if (boot <= 3) { return { ok: false, status: 502 }; }
+      }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () { return boot >= 4; }, function () {
+      assert(boot >= 4, 'the 502s must be retried, got ' + boot);
+      var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+      var offsets = uploads.map(function (c) { return (/offset=(\\d+)/.exec(c.url) || [])[1]; });
+      assert(new Set(offsets).size === 1 && offsets[0] === '0',
+             'a boot retry resends the SAME slice at the same offset: ' + offsets);
+      assert(uploads[uploads.length - 1].opts.body !== undefined, 'the slice was retried with its body');
+      console.log(JSON.stringify({ ok: true, attempts: boot }));
+    }, 4000);
+""")
+
+
 def _script(drive: str) -> str:
     with open(os.path.join(ROOT, "frontend", "auto_proxy.js"), encoding="utf-8") as f:
         js = f.read()
@@ -464,3 +494,8 @@ def test_a_late_engine_still_lands_direct(tmp_path):
 @node_only
 def test_offset_mismatch_restarts_the_stream(tmp_path):
     assert _run(tmp_path, "restart.js", RESTART_ON_409_DRIVE)["ok"]
+
+
+@node_only
+def test_engine_restart_mid_upload_retries_the_slice(tmp_path):
+    assert _run(tmp_path, "boot.js", BOOT_RETRY_DRIVE)["ok"]

@@ -520,14 +520,8 @@ div[data-testid="stHorizontalBlock"] > div[data-testid="column"] { min-width: 24
 </style>
 """, unsafe_allow_html=True)
 
-st.markdown("""
-<div class="hero">
-  <div class="eyebrow">Quran Caption Studio</div>
-  <div class="title">Quran Caption</div>
-  <div class="lede">Upload a recitation and get ayah-accurate captions you can
-  style, verify against the audio, and burn into the video.</div>
-</div>
-""", unsafe_allow_html=True)
+st.markdown('<div class="hero"><div class="title">Quran Caption</div></div>',
+            unsafe_allow_html=True)
 
 MAX_SIZE = _MAX_UPLOAD_BYTES
 
@@ -1128,7 +1122,6 @@ def _video_upload_watch():
         return
     st_ = media_store.engine_media_status(API_URL, mid, timeout=5)
     if st_ is None:
-        st.caption("Checking the video upload…")
         return
     total = st_["total"] or 0
     size = st_["size"]
@@ -1145,7 +1138,7 @@ def _video_upload_watch():
         return
     pct = (size / total) if total else 0.0
     st.progress(min(max(pct, 0.0), 0.99),
-                text=f"The picture is uploading … {size / 1e6:.0f} of {total / 1e6:.0f} MB — needed only for the MP4")
+                text=f"Video {size / 1e6:.0f}/{total / 1e6:.0f} MB")
 
 
 def ensure_media():
@@ -1162,11 +1155,11 @@ def ensure_media():
         if carrier_mode():
             # The bytes live in the browser's direct upload; this process
             # has nothing to re-send — ask the user to pick the file again.
-            st.warning("The caption engine restarted and lost the file — re-select it to upload again.")
+            st.warning("File lost — pick it again.")
             return
         payload = media_bytes()
         if payload is None:
-            st.warning("Video preview unavailable: re-select the file to upload it again.")
+            st.warning("Pick the file again.")
             return
         try:
             resp = post_media(
@@ -1188,7 +1181,7 @@ def ensure_media():
         else:
             # Engine restarted and lost the copy — re-upload next run.
             ss["media_uploaded"] = False
-            st.warning("Video preview unavailable: engine restarted, press Generate Captions again.")
+            st.warning("Engine restarted — press Generate again.")
     else:
         ss["media_url"] = PUBLIC_URL + f"/media/{ss['media_id']}"
 
@@ -1257,11 +1250,7 @@ def show_detection(result: dict):
 # ---------------------------------------------------------------- Step 1: upload
 if ss["align_result"] is None:
     with st.container(border=True, key="card_upload"):
-        section_header(
-            "1", "Upload recitation",
-            "A video or audio recording — captions are aligned to the Quran text.",
-            "step 1 of 3",
-        )
+        section_header("1", "Upload")
 
         uploaded = st.file_uploader(
             "Choose a video — or an audio file",
@@ -1281,21 +1270,15 @@ if ss["align_result"] is None:
             carrier = (media_store.parse_carrier(uploaded.getvalue())
                        if media_store.is_carrier(uploaded.name or "") else None)
             if media_store.is_carrier(uploaded.name or "") and carrier is None:
-                st.error("Unrecognized upload carrier — pick your recording again.")
+                st.error("Pick the file again.")
                 st.stop()
             if carrier and carrier.get("too_large"):
-                st.error(
-                    f"File too large. Maximum {MAX_SIZE // (1024 * 1024)}MB — "
-                    "trim long recordings before uploading on mobile."
-                )
+                st.error(f"Max {MAX_SIZE // (1024 * 1024)}MB.")
                 st.stop()
             carrier = carrier if (carrier and not carrier.get("too_large")) else None
             big = carrier["size"] if carrier else uploaded.size
             if big > MAX_SIZE:
-                st.error(
-                    f"File too large. Maximum {MAX_SIZE // (1024 * 1024)}MB — "
-                    "trim long recordings before uploading on mobile."
-                )
+                st.error(f"Max {MAX_SIZE // (1024 * 1024)}MB.")
                 st.stop()
             meta_name = carrier["name"] if carrier else uploaded.name
             meta_type = carrier["type"] if carrier else (uploaded.type or "")
@@ -1354,18 +1337,10 @@ if ss["align_result"] is None:
                 ss["preview_video_tried"] = False
                 ss["media_upload_pct"] = None
             if source_is_video():
-                st.caption(
-                    f"Video received: **{source_video_name()}** — the captions start "
-                    "from its soundtrack, which is already on the caption engine; the "
-                    "picture streams straight to it in the background for the burn-in, "
-                    "and the MP4 keeps your video."
-                )
+                st.caption(source_video_name())
             elif carrier and not carrier.get("is_video"):
                 _size = ss["file_meta"].get("size") or carrier["size"]
-                st.caption(
-                    f"Received: **{meta_name}** ({_size / 1e6:.1f} MB) — streaming to the "
-                    "caption engine. Captions can start as soon as it lands."
-                )
+                st.caption(f"{meta_name} · {_size / 1e6:.1f} MB")
 
         has_file = ss["file_bytes"] is not None or ss.get("media_uploaded")
         if has_file:
@@ -1375,10 +1350,6 @@ if ss["align_result"] is None:
                     st.video(ss["file_bytes"])
                 elif not source_is_video():
                     st.audio(ss["file_bytes"])
-            else:
-                # Bytes were dropped after upload to save RAM; the server copy
-                # is reused, so just offer Generate again (e.g. after a failure).
-                st.info("This file is already on the caption engine — generate captions, or pick another file.")
 
             # Before the (blocking) align so its widget state survives the
             # rerun the finished job triggers.
@@ -1397,28 +1368,24 @@ if ss["align_result"] is None:
                     # media_id before the last slice lands would read a
                     # truncated file, so the align waits for completeness.
                     pct = ss.get("media_upload_pct")
-                    st.info(
-                        (f"The file is still uploading — **{pct}%** complete. "
-                         if pct is not None else
-                         "The caption engine is still receiving the file — ")
-                        + "captions start the moment it lands. Press Generate again."
-                    )
+                    st.info(f"Uploading — {pct}%. Press Generate again." if pct is not None
+                            else "Uploading — press Generate again.")
                 else:
                     if not ss.get("media_id"):
                         ss["media_id"] = uuid.uuid4().hex[:10]
                     ss["align_key"] = uuid.uuid4().hex
 
             if ss.get("align_key"):
-                with st.status("Running speech recognition + surah detection…", expanded=False) as status:
+                with st.status("Aligning…", expanded=False) as status:
                     try:
                         # Upload ONCE: the file goes to /media, then /align
                         # reuses that server-side copy via media_id (no second
                         # upload).
                         if not ss.get("media_uploaded"):
-                            status.update(label="Uploading file (once)…", state="running")
+                            status.update(label="Uploading…", state="running")
                             payload = media_bytes()
                             if payload is None:
-                                st.error("Upload failed: file bytes unavailable — re-select the file.")
+                                st.error("Pick the file again.")
                                 ss["align_key"] = None
                                 st.stop()
                             up = post_media(
@@ -1473,17 +1440,7 @@ if ss["align_result"] is not None and ss["segments"]:
     ensure_video_preview()
 
     with st.container(border=True, key="card_preview"):
-        section_header(
-            "2", "Preview & style",
-            "The overlay is a preview — burn it into the video at the export step.",
-            "step 2 of 3",
-        )
-        if source_is_video() and not ss.get("video_uploaded"):
-            st.caption(
-                "Your video is uploading in the background — the picture already "
-                "plays from your device, and rendering unlocks when the upload lands."
-            )
-
+        section_header("2", "Preview & style")
         lang = st.segmented_control(
             "Caption language",
             options=["ar", "en", "both"],
@@ -1564,11 +1521,7 @@ if ss["align_result"] is not None and ss["segments"]:
 
     # ---------------------------------------------------------------- Step 3: export
     with st.container(border=True, key="card_export"):
-        section_header(
-            "3", "Export",
-            "Take the subtitles as files, or burn them into the video.",
-            "step 3 of 3",
-        )
+        section_header("3", "Export")
         srt_content = srt_from_segments(ss["segments"], ss["lang"])
 
         st.markdown('<div class="subhead">Subtitle files</div>', unsafe_allow_html=True)
@@ -1591,8 +1544,6 @@ if ss["align_result"] is not None and ss["segments"]:
                 width="stretch",
                 icon=":material/closed_caption:",
             )
-        st.caption("Files follow the caption language selected above.")
-
         st.markdown('<div class="subhead">Burn into the video</div>', unsafe_allow_html=True)
         _choices = list(RESOLUTIONS.keys())
         if _LOW_CPU:
@@ -1602,7 +1553,7 @@ if ss["align_result"] is not None and ss["segments"]:
             index=_choices.index("720p") if _LOW_CPU and "720p" in _choices else 0,
         )
         if _LOW_CPU:
-            st.caption("This free host renders up to 720p — 1080p exceeds its memory limit.")
+            st.caption("Up to 720p on this host.")
         res_w, res_h = RESOLUTIONS[res_label]
 
         # A video picked in step 1 streams straight to the engine (never
@@ -1614,14 +1565,13 @@ if ss["align_result"] is not None and ss["segments"]:
         _vup = bool(ss.get("video_uploaded"))
         if _from_video:
             if _vup:
-                st.caption(f"Video: {source_video_name()}")
-                st.success("Original video uploaded — ready to render.")
+                st.success("Video ready.")
             else:
                 # Live progress of the direct-to-engine transfer; the host
                 # must not stream it a second time for the render.
                 _video_upload_watch()
                 _vfile = st.file_uploader(
-                    "If the transfer stalled, pick the video file again",
+                    "Pick video again",
                     type=["mp4", "webm", "mov", "avi", "mkv"],
                     label_visibility="collapsed",
                     key=f"video_uploader_fallback_{ss['media_id']}",
@@ -1633,7 +1583,6 @@ if ss["align_result"] is not None and ss["segments"]:
                     else:
                         st.rerun()
         else:
-            st.caption("The video the captions are burned into.")
             # The uploader is only rendered until the video is on the
             # engine: Streamlit keeps every uploaded file in memory
             # (BytesIO) for as long as its widget exists, and a 40MB+
@@ -1657,9 +1606,8 @@ if ss["align_result"] is not None and ss["segments"]:
                         # Drop the uploader (and with it the in-memory
                         # file) and swap the preview to the real picture.
                         st.rerun()
-                st.caption("Captions are burned into a picture — add the video to use.")
             else:
-                st.success("Original video uploaded — ready to render.")
+                st.success("Video ready.")
 
         # Without the picture there is nothing to burn into, so the render
         # stays locked instead of failing in FFmpeg (it needs a video stream).
@@ -1670,7 +1618,6 @@ if ss["align_result"] is not None and ss["segments"]:
         )
         if render_clicked:
             if _needs_video:
-                st.error("The video has not finished uploading yet — the render needs the picture.")
                 st.stop()
             # The burn-in uses the ORIGINAL video when one was supplied, else
             # the media the captions were made from.
@@ -1681,7 +1628,7 @@ if ss["align_result"] is not None and ss["segments"]:
             if not ss.get("media_uploaded") and not ss.get("video_media_id"):
                 payload = media_bytes()
                 if payload is None:
-                    st.error("Upload failed: file bytes unavailable — re-select the file.")
+                    st.error("Pick the file again.")
                     st.stop()
                 try:
                     up = post_media(
@@ -1710,7 +1657,7 @@ if ss["align_result"] is not None and ss["segments"]:
             else:
                 if resp.status_code == 404:
                     ss["media_uploaded"] = False
-                    st.error("Engine lost the uploaded copy (restarted) — press Render again to re-upload once.")
+                    st.error("Press Render again to re-upload.")
                 elif resp.status_code != 200:
                     st.error(f"Render failed to start: {api_error(resp)}")
                 else:
@@ -1736,9 +1683,6 @@ if ss["align_result"] is not None and ss["segments"]:
                               text=f"{job['status'].title()} · {job['progress']:.0f}%"
                                    + (f" · {job['encoder']}" if job.get("encoder") else "")
                                    + (f" · {_elapsed // 60} min {_elapsed % 60:02d}s" if _elapsed >= 60 else ""))
-                st.caption("Rendering on a shared CPU — a long clip takes several minutes. "
-                           "Keep this tab open to download the result.")
-
                 if job["status"] == "error":
                     st.error(f"Render failed: {job['error']}")
                     ss["render_job_id"] = None
@@ -1777,10 +1721,7 @@ if ss["align_result"] is not None and ss["segments"]:
     # ---------------------------------------------------------------- Sync inspector
     _words = (ss.get("align_result") or {}).get("words") or []
     with st.expander("Sync inspector", icon=":material/graphic_eq:", key="exp_inspector"):
-        st.caption(
-            "Waveform, speech and captions on one timeline. "
-            "Wheel = zoom, drag = pan, click = seek."
-        )
+        st.caption("Wheel = zoom · drag = pan · click = seek")
         # Building the chart reads the whole audio, so it only runs on demand.
         if st.button("Build the sync chart", key="sync_build", icon=":material/analytics:"):
             ss["sync_live"] = True
@@ -1819,8 +1760,7 @@ if ss["align_result"] is not None and ss["segments"]:
         # no st.rerun() here: Streamlit reruns automatically after on_change
         # (an explicit rerun causes a double-rerun that can drop edits).
 
-    with st.expander("Fine-tune timings & text", icon=":material/table_chart:", key="exp_timing"):
-        st.caption("Edit any cue to fix a misalignment; changes apply to the player and both exports.")
+    with st.expander("Edit timings & text", icon=":material/table_chart:", key="exp_timing"):
         ayahs = sorted({s["ayah"] for s in ss["segments"]})
         jump = st.selectbox(
             "Jump to ayah",
@@ -1829,12 +1769,10 @@ if ss["align_result"] is not None and ss["segments"]:
         )
         full_df = pd.DataFrame(ss["segments"])[["ayah", "start", "end", "text_ar", "text_en"]]
         if jump == "All":
-            df, editable, note = full_df, True, None
+            df, editable = full_df, True
         else:
             df = full_df[full_df["ayah"] == int(jump)]
-            editable, note = False, "Viewing one ayah — switch back to All to edit."
-        if note:
-            st.caption(note)
+            editable = False
         st.data_editor(
             df,
             key="seg_editor",
@@ -1856,7 +1794,7 @@ if ss["align_result"] is not None and ss["segments"]:
     st.write("")
     with st.container(horizontal=True, horizontal_alignment="center"):
         if st.button(
-            "Start over with a different clip",
+            "Start over",
             icon=":material/restart_alt:",
             type="tertiary",
             key="start_over",

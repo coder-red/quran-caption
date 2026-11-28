@@ -3,7 +3,9 @@ from collections import Counter
 
 from rapidfuzz import fuzz
 
-from data.quran_text import load_ayah_texts, load_english_texts, _normalize, _normalize_std
+from data.quran_text import (
+    load_ayah_texts, load_english_texts, load_word_glosses,
+    _normalize, _normalize_std)
 
 
 LEAD_IN = 0.02
@@ -1647,6 +1649,172 @@ def _find_canon_seq(canon: list[str], words: list[str]) -> int | None:
     return None
 
 
+_WBW_PUNCT = "[]()\"'“”‘’.,;:!?-\u2013\u2014"
+_WBW_STOP = set(
+    "a an the of to in on at by for from with and or nor but is are was were "
+    "be been will would shall he she it they we you i his her its their our "
+    "your this that these those not there as than so yet".split())
+_WBW_CUT_STOP = set(
+    "the a an this that these those its his her their our your and or but "
+    "so".split())
+
+
+def _wbw_norm(text: str) -> list[str]:
+    s = (text or "").lower()
+    for ch in _WBW_PUNCT:
+        s = s.replace(ch, " ")
+    return s.split()
+
+
+def _wbw_stem(token: str) -> str:
+    t = (token or "").lower().strip("[]()\"'“”‘’.,;:!?-\u2013\u2014")
+    if t.endswith("'s"):
+        t = t[:-2]
+    for suf in ("ing", "ed", "es", "s"):
+        if len(t) > 4 and t.endswith(suf):
+            return t[: -len(suf)]
+    return t
+
+
+def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
+                       first: int, last: int) -> tuple[int, int]:
+    """English slice of the ayah that belongs to the recited word range.
+
+    A run that starts (or ends) mid-ayah cannot be placed proportionally alone:
+    the word itself is the evidence. The glosses of the run's first/last words
+    are matched against the translation, and the nearest match to the
+    proportional position wins (a repeated ayah has the same words twice, so
+    proximity disambiguates)."""
+    n = len(en_words)
+    if first <= 0 and last >= n_ar:
+        return 0, n
+    stems = [_wbw_stem(t) for t in en_words]
+    prop_f = first * n / n_ar
+    prop_l = last * n / n_ar
+
+    def _content_of(i: int) -> set[str]:
+        return {_wbw_stem(t) for t in _wbw_norm(glosses[i])} - _WBW_STOP
+
+    def _nearest(hits: list[int], target: float) -> int | None:
+        return min(hits, key=lambda j: abs(j - target)) if hits else None
+
+    head: list[int] = []
+    for i in range(first, min(last, first + 3)):
+        cs = _content_of(i)
+        head.extend(j for j, s in enumerate(stems) if s in cs)
+    tail: list[int] = []
+    for i in range(max(first, last - 3), last):
+        cs = _content_of(i)
+        tail.extend(j for j, s in enumerate(stems) if s in cs)
+
+    hit_f = _nearest(head, prop_f) if first > 0 else 0
+    hit_l = _nearest(tail, prop_l) if last < n_ar else n - 1
+    f = hit_f if hit_f is not None else round(prop_f)
+    l = (hit_l + 1) if hit_l is not None else round(prop_l)
+    f = max(0, min(f, n - 1))
+    l = max(f + 1, min(n, l))
+    # A run that stops on a preposition ("...disbelieved from") still shows
+    # that preposition's translation: extend one word past it.
+    if 0 < last < n_ar and l < n:
+        last_gloss = {_wbw_stem(t) for t in _wbw_norm(glosses[last - 1])}
+        if last_gloss and last_gloss <= _WBW_STOP:
+            l += 1
+    # Never start the translation on a bare helper ("not", "do", "you"): the
+    # reciter began mid-phrase, but the English sentence can still read off
+    # its first word.
+    helper = _EN_DANGLING | _EN_LIGHT
+    back = 0
+    while f > 0 and back < 3 and (
+            en_words[f - 1].strip("[]()\"'“”‘’.,;:!?-\u2013\u2014").lower()
+            in helper):
+        f -= 1
+        back += 1
+    for e in range(l, min(n, l + 4) + 1):
+        if _ends_clause(en_words[e - 1]):
+            l = e
+            break
+    return f, l
+
+
+def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
+                      ranges: list[tuple[int, int]], lo: int, hi: int
+                      ) -> list[tuple[int, int]] | None:
+    """Partition en_words[lo:hi] into one contiguous chunk per cue.
+
+    The word glosses say which English words translate which Arabic word, so,
+    for each cue, its Arabic words' glosses are the evidence of where its
+    translation sits. The best partition trades that coverage against a length
+    penalty (a cue must not swallow the next cue's words) and distance from
+    the proportional position; being global, no cue can starve because an
+    earlier one over- or under-consumed. Returns absolute (a, b) slices, or
+    None when the ayah cannot be split this way (no gloss data, fewer English
+    words than cues, or no word matches at all)."""
+    k = len(ranges)
+    n = hi - lo
+    if k <= 0 or n < k:
+        return None
+    stems = [_wbw_stem(t) for t in en_words[lo:hi]]
+    cue_sets: list[tuple[set[str], set[str]]] = []
+    evidence = 0
+    for a, b in ranges:
+        toks: set[str] = set()
+        for i in range(a, min(b, len(glosses))):
+            toks.update(_wbw_stem(t) for t in _wbw_norm(glosses[i]))
+        content = toks - _WBW_STOP
+        evidence += len(content)
+        cue_sets.append((content, toks))
+    if not evidence:
+        return None
+    total_ar = sum(b - a for a, b in ranges) or 1
+    expected: list[float] = []
+    cum = 0
+    for a, b in ranges:
+        expected.append((cum + (b - a) / 2) / total_ar * n)
+        cum += b - a
+
+    neg = float("-inf")
+    dp = [[neg] * (n + 1) for _ in range(k + 1)]
+    back = [[0] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+    for c in range(k):
+        content, toks = cue_sets[c]
+        light = toks & _WBW_STOP
+        max_j = n - (k - c - 1)
+        for i in range(0, n - (k - c - 1)):
+            base = dp[c][i]
+            if base == neg:
+                continue
+            got_c: set[str] = set()
+            got_l: set[str] = set()
+            for j in range(i + 1, max_j + 1):
+                t = stems[j - 1]
+                if t in content:
+                    got_c.add(t)
+                if t in light:
+                    got_l.add(t)
+                score = (3.0 * len(got_c) + 0.8 * len(got_l)
+                         - 0.55 * (j - i))
+                if content and len(got_c) == len(content):
+                    score += 1.5
+                if j < n and stems[j - 1] in _WBW_CUT_STOP:
+                    # "You do not see in the" — an article or conjunction at
+                    # the end reads cut off; the next cue can take it.
+                    score -= 1.2
+                score -= 0.35 * abs((i + j) / 2.0 - expected[c])
+                if base + score > dp[c + 1][j]:
+                    dp[c + 1][j] = base + score
+                    back[c + 1][j] = i
+    if dp[k][n] == neg:
+        return None
+    bounds = [n]
+    j = n
+    for c in range(k, 0, -1):
+        j = back[c][j]
+        bounds.append(j)
+    bounds.reverse()
+    return [(lo + bounds[c], lo + bounds[c + 1]) for c in range(k)]
+
+
 def _qud_cue_english(segments: list[dict], texts_ar: dict,
                      texts_en: dict) -> None:
     """Assign each cue its own slice of the ayah translation, once, at the
@@ -1689,12 +1857,22 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             runs.append((k, [(cue, a, b)]))
         cursor = b
 
+    glosses = load_word_glosses()
     for (surah, ayah), items in runs:
         en_words = (texts_en.get(f"{surah}:{ayah}") or "").split()
         n_ar = len((texts_ar.get(f"{surah}:{ayah}") or "").split())
         if not en_words or not n_ar:
             continue
         first, last = items[0][1], items[-1][2]
+        gl = glosses.get(f"{surah}:{ayah}")
+        if gl and len(gl) == n_ar:
+            lo, hi = _run_english_edges(en_words, gl, n_ar, first, last)
+            chunks = _gloss_cue_chunks(
+                en_words, gl, [(a, b) for _c, a, b in items], lo, hi)
+            if chunks:
+                for (cue, _a, _b), (ca, cb) in zip(items, chunks):
+                    cue["text_en"] = " ".join(en_words[ca:cb])
+                continue
         f = min(round(first * len(en_words) / n_ar), len(en_words) - 1)
         l = max(f + 1, round(last * len(en_words) / n_ar))
         # The run's outer edges keep whole clauses (a clip that starts
@@ -1709,13 +1887,50 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             cue["text_en"] = " ".join(sub[ca:cb])
 
 
+def _qud_breath_runs(silence_runs, words) -> list[tuple[float, float]]:
+    """Silence runs that are real breaths on the QUD path.
+
+    QUD's word times are phoneme-accurate, so a VAD dip while one of its words
+    is already sounding is NOT a breath — the reciter is holding a vowel or
+    articulating through a short energy dip. The live host feeds the extracted
+    Opus soundtrack to the VAD, which measures a 0.42 s dip at 39.646 that
+    overlaps the word أَنَّهُم (QUD 40.09-41.52); the original MP3 does not.
+    Trimming at that dip threw away the whole word and left 1.8 s of voiced
+    recitation with no caption on screen. Only runs that are long enough AND
+    not covered by a sounding QUD word are safe to treat as pauses."""
+    runs = sorted(silence_runs or [])
+    if not runs:
+        return []
+    spans = [(float(w.get("start", 0.0)), float(w.get("end", 0.0)))
+             for w in (words or []) if "start" in w and "end" in w]
+    out: list[tuple[float, float]] = []
+    for s, e in runs:
+        if e - s < SILENCE_SPLIT:
+            continue
+        length = e - s
+        # A word sounding across most of the dip (or through it) proves the
+        # reciter is still voicing — the energy gate misread a held vowel. A
+        # word that merely clips the onset (< half the dip) does NOT: a real
+        # breath often starts inside an over-long word stamp.
+        if any(ws <= s + 0.05 and
+               (we >= e - 0.05 or
+                min(we, e) - max(ws, s) >= 0.5 * length)
+               for ws, we in spans):
+            continue
+        out.append((s, e))
+    return out
+
+
 def _qud_trim_silence_overhang(segments: list[dict], silence_runs) -> list[dict]:
     """Cut a cue back to the silence onset when its end reaches past a measured
     breath. QUD's word durations can absorb the trailing pause into the last
     word (measured: a 0.49 s breath at 44.25 sat inside a cue ending 44.77,
     i.e. the previous words stayed on screen while the reciter breathed).
     Only cues that STRADDLE the run are touched — a cue already ending before
-    it is left alone, and a start inside a run is handled by padding."""
+    it is left alone, and a start inside a run is handled by padding.
+
+    Callers MUST pass only real breaths (`_qud_breath_runs`): a dip inside a
+    QUD word is articulation, and trimming there would blank voiced text."""
     if not silence_runs:
         return segments
     runs = sorted(silence_runs)
@@ -1803,10 +2018,11 @@ def segments_from_qud_alignment(
     segments = subdivide_word_cues(
         segments, words_out, silence_runs, raw_segs, trust_times=True)
     _qud_cue_english(segments, texts_ar, texts_en)
-    # A caption blanks for a BREATH, not for every 0.2-0.4 s articulation dip:
-    # a 0.38 s VAD dip inside a QUD word pulled the cue end back and left
-    # 1.18 s of recited "أَنَّهُم" with no caption (real Al-Hashr at 40.1 s).
-    breaths = [(s, e) for s, e in (silence_runs or []) if e - s >= SILENCE_SPLIT]
+    # A caption blanks for a BREATH, not for a VAD dip inside a QUD word. The
+    # phoneme-accurate word stamps are the stronger evidence: on the live host
+    # the Opus soundtrack's dips at 39.65 / 160.38 / 298.17 / 306.17 overlap
+    # recited words, and trimming there blanked up to 2.1 s of voiced audio.
+    breaths = _qud_breath_runs(silence_runs, words_out)
     segments = _qud_trim_silence_overhang(segments, breaths)
     segments = apply_sync_padding(segments, breaths)
     for s in segments:
