@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import sys
@@ -94,52 +95,41 @@ def source_video_name() -> str:
     return media_store.proxy_source_name(meta.get("name") or "") or (meta.get("name") or "video")
 
 
-def poll_align_job(jid: str, status):
+def poll_align_job(jid: str, status=None, on_progress=None):
     """Poll a running align job; the result dict, or None after an error.
 
     Lives on the (job id) instead of a single script run: the burn-in video
     landing mid-align stops the running script (Streamlit reruns on any
     widget change), and without this the finished job was orphaned and the
-    page fell back to "Generate captions"."""
-    prog = st.progress(0, text="Queued…")
+    page fell back to "Generate captions". on_progress(pct, stage) paints the
+    filled Generate button instead of a separate progress widget."""
     misses, started, last_pct = 0, time.time(), 0
+
+    def paint(pct, stage):
+        if on_progress:
+            on_progress(pct, stage)
+        if status:
+            status.update(label=stage)
+
     while True:
-        time.sleep(0.8)
+        time.sleep(0.6)
         try:
             job = requests.get(f"{API_URL}/align/status/{jid}", timeout=15).json()
             misses = 0
         except (requests.RequestException, ValueError):
             misses += 1
             elapsed = int(time.time() - started)
-            prog.progress(
-                last_pct, text=f"Reconnecting… ({misses}/5) · {elapsed}s elapsed",
-            )
+            paint(last_pct, f"Reconnecting… {elapsed}s")
             if misses >= 5:
-                prog.empty()
-                status.update(label="Engine unreachable", state="error")
-                st.error(
-                    "Lost contact with the caption engine after "
-                    f"{elapsed}s (it may have crashed). Press Generate captions "
-                    "to retry once the engine is back up."
-                )
+                st.error("Caption engine unreachable — press Generate again.")
                 return None
             continue
         if not isinstance(job, dict) or "status" not in job:
-            prog.empty()
-            status.update(label="Job lost", state="error")
-            st.error(
-                "The engine no longer knows this align job (it may have "
-                "restarted). Press Generate captions to run it again."
-            )
+            st.error("Align job lost — press Generate again.")
             return None
         pct = job.get("progress", 0)
         last_pct = min(99, int(pct))
-        prog.progress(
-            last_pct,
-            text=f"{job.get('stage', 'working…')} · {pct:.0f}% · "
-                 f"{int(time.time() - started)}s elapsed",
-        )
-        status.update(label=job.get("stage", "working…"))
+        paint(last_pct, job.get("stage", "Working…"))
         if job.get("status") == "error":
             # /align/status carries no message — fetch it from the result
             # endpoint (now surfaces the real job error).
@@ -148,8 +138,6 @@ def poll_align_job(jid: str, status):
                 msg = requests.get(f"{API_URL}/align/result/{jid}", timeout=30).json().get("error")
             except (requests.RequestException, ValueError):
                 msg = None
-            prog.empty()
-            status.update(label="Failed", state="error")
             st.error(f"Align failed: {msg or 'unknown error'}")
             return None
         if job.get("status") == "done":
@@ -157,17 +145,14 @@ def poll_align_job(jid: str, status):
     try:
         data = requests.get(f"{API_URL}/align/result/{jid}", timeout=60).json()
     except (requests.RequestException, ValueError) as e:
-        prog.empty()
-        status.update(label="Result fetch failed", state="error")
         st.error(f"Could not fetch the result: {e}")
         return None
     if "error" in data:
-        prog.empty()
-        status.update(label="Failed", state="error")
         st.error(f"Could not identify the surah: {data['error']}")
         return None
-    prog.progress(100, text="Done · captions ready")
-    status.update(label="Surah detected — captions ready", state="complete")
+    paint(100, "Complete")
+    if status:
+        status.update(label="Captions ready", state="complete")
     return data
 
 
@@ -422,6 +407,25 @@ div[data-testid="stFileUploaderDropzoneInstructions"] span { color: var(--text);
   color: #04160F;
 }
 
+/* The Generate button becomes its own progress bar: one click starts the
+   upload wait and the align, and the fill runs from 0 to 100. */
+.genbar {
+  position: relative; overflow: hidden; width: 100%; min-height: 46px;
+  display: flex; align-items: center; justify-content: center;
+  border-radius: 10px; background: rgba(255,255,255,0.04);
+  border: 1px solid var(--border); font-weight: 800;
+}
+.genbar-fill {
+  position: absolute; left: 0; top: 0; bottom: 0;
+  background: linear-gradient(90deg, #0E7C5A, #10B981);
+  transition: width 300ms ease;
+}
+.genbar.done .genbar-fill { background: linear-gradient(90deg, #10B981, #D4AF37); }
+.genbar-label {
+  position: relative; z-index: 1; color: #F4FFFB;
+  text-shadow: 0 1px 4px rgba(0,0,0,0.75); font-size: 0.92rem;
+}
+
 /* Download link for the burned MP4: Streamlit's download_button needs the
    whole video in RAM, which OOM-kills the 512MB host, so the file is served
    from the static dir and this is a plain link with a download attribute. */
@@ -661,10 +665,6 @@ def srt_from_segments(segments: list[dict], language: str) -> str:
             lines.append(seg.get("text_ar") or "")
         lines.append("")
     return "\n".join(lines)
-
-
-def vtt_from_srt(srt: str) -> str:
-    return "WEBVTT\n\n" + srt.replace(",", ".")
 
 
 def style_payload(extra: dict | None = None) -> dict:
@@ -1205,6 +1205,19 @@ def ensure_video_preview():
             ss["preview_video_uri"] = url
 
 
+def generate_button_html(pct: int, label: str, done: bool = False) -> str:
+    """The Generate button while it is working: a filled bar, not a spinner
+    plus a second button to press when the upload happens to finish first."""
+    pct = max(0, min(100, int(pct)))
+    cls = "genbar done" if done else "genbar"
+    return (
+        f'<div class="{cls}" role="progressbar" aria-valuenow="{pct}" '
+        f'aria-valuemin="0" aria-valuemax="100">'
+        f'<div class="genbar-fill" style="width:{pct}%"></div>'
+        f'<span class="genbar-label">{html.escape(label)} · {pct}%</span></div>'
+    )
+
+
 def section_header(num: str, title: str, sub: str = "", tag: str = "") -> None:
     tag_html = f'<span class="tag">{tag}</span>' if tag else ""
     sub_html = f'<div class="sub">{sub}</div>' if sub else ""
@@ -1324,6 +1337,7 @@ if ss["align_result"] is None:
                 ss["align_result"] = None
                 ss["align_key"] = None
                 ss["align_job_id"] = None
+                ss["gen_wait_start"] = None
                 ss["segments"] = None
                 ss["sync_live"] = False
                 ss["sync_payload"] = None
@@ -1351,76 +1365,103 @@ if ss["align_result"] is None:
                 elif not source_is_video():
                     st.audio(ss["file_bytes"])
 
-            # Before the (blocking) align so its widget state survives the
-            # rerun the finished job triggers.
-            generate = st.button(
-                "Generate captions", type="primary", width="stretch",
-                icon=":material/auto_awesome:",
-            )
+            # One click is enough: the Generate button turns into its own
+            # progress bar and waits for the upload to land before aligning.
+            generate = False
+            if not ss.get("align_key"):
+                generate = st.button(
+                    "Generate captions", type="primary", width="stretch",
+                    icon=":material/auto_awesome:",
+                )
             # An align is a multi-minute job, and ANY widget change (e.g. the
             # burn-in video landing mid-align) restarts this script. So the
             # job lives in session state: `align_key` makes the start
             # idempotent (the engine returns the job it already started) and
             # `align_job_id` resumes polling after a rerun.
-            if generate and not ss.get("align_key"):
-                if carrier_mode() and not align_src_ready():
-                    # The engine streams the file in itself; aligning by
-                    # media_id before the last slice lands would read a
-                    # truncated file, so the align waits for completeness.
-                    pct = ss.get("media_upload_pct")
-                    st.info(f"Uploading — {pct}%. Press Generate again." if pct is not None
-                            else "Uploading — press Generate again.")
-                else:
-                    if not ss.get("media_id"):
-                        ss["media_id"] = uuid.uuid4().hex[:10]
-                    ss["align_key"] = uuid.uuid4().hex
+            if generate:
+                if not ss.get("media_id"):
+                    ss["media_id"] = uuid.uuid4().hex[:10]
+                ss["align_key"] = uuid.uuid4().hex
+                ss["gen_wait_start"] = time.time()
 
             if ss.get("align_key"):
-                with st.status("Aligning…", expanded=False) as status:
-                    try:
-                        # Upload ONCE: the file goes to /media, then /align
-                        # reuses that server-side copy via media_id (no second
-                        # upload).
-                        if not ss.get("media_uploaded"):
-                            status.update(label="Uploading…", state="running")
-                            payload = media_bytes()
-                            if payload is None:
-                                st.error("Pick the file again.")
-                                ss["align_key"] = None
-                                st.stop()
-                            up = post_media(
-                                ss["media_id"], ss["file_meta"]["name"], payload,
-                                ss["file_meta"]["type"],
-                            )
-                            if up.status_code != 200:
-                                st.error(f"Upload failed: {api_error(up)}")
-                                ss["align_key"] = None
-                                st.stop()
-                            ss["media_uploaded"] = True
-                            drop_media_bytes()
-                        if not ss.get("align_job_id"):
-                            resp = requests.post(
-                                f"{API_URL}/align",
-                                # Engine is chosen server-side (ASR_BACKEND env)
-                                # — no UI override, so that field is omitted.
-                                data={"job": "1", "media_id": ss["media_id"],
-                                      "key": ss["align_key"]},
-                                timeout=120,
-                            )
-                            if resp.status_code != 200:
-                                st.error(f"API error {resp.status_code}: {api_error(resp)}")
-                                ss["align_key"] = None
-                                st.stop()
-                            ss["align_job_id"] = resp.json()["job_id"]
-                    except requests.RequestException as e:
-                        st.error(f"Could not reach the caption engine: {e}")
-                        ss["align_key"] = None
-                        st.stop()
-                    data = poll_align_job(ss["align_job_id"], status)
+                gen_slot = st.empty()
+
+                def paint(pct, label, done=False):
+                    gen_slot.html(
+                        generate_button_html(pct, label, done),
+                        unsafe_allow_javascript=True,
+                    )
+
+                try:
+                    # Legacy (non-carrier) clips still upload through the app;
+                    # direct clips are already streaming into the engine.
+                    if not ss.get("media_uploaded") and not carrier_mode():
+                        paint(4, "Uploading…")
+                        payload = media_bytes()
+                        if payload is None:
+                            st.error("Pick the file again.")
+                            ss["align_key"] = None
+                            st.stop()
+                        up = post_media(
+                            ss["media_id"], ss["file_meta"]["name"], payload,
+                            ss["file_meta"]["type"],
+                        )
+                        if up.status_code != 200:
+                            st.error(f"Upload failed: {api_error(up)}")
+                            ss["align_key"] = None
+                            st.stop()
+                        ss["media_uploaded"] = True
+                        drop_media_bytes()
+
+                    # The browser streams the file itself; aligning before the
+                    # last slice lands would read a truncated file. Wait here
+                    # instead of asking for a second click.
+                    started = ss.get("gen_wait_start") or time.time()
+                    while carrier_mode() and not align_src_ready():
+                        pct = ss.get("media_upload_pct")
+                        paint(int(45 * (pct or 0) / 100), "Uploading audio…")
+                        elapsed = time.time() - started
+                        if pct is None and elapsed > 30:
+                            st.error("Caption engine unreachable — press Generate again.")
+                            ss["align_key"] = None
+                            st.stop()
+                        if elapsed > 600:
+                            st.error("Upload stalled — pick the file again.")
+                            ss["align_key"] = None
+                            st.stop()
+                        time.sleep(0.5)
+
+                    if not ss.get("align_job_id"):
+                        paint(45, "Starting…")
+                        resp = requests.post(
+                            f"{API_URL}/align",
+                            # Engine is chosen server-side (ASR_BACKEND env)
+                            # — no UI override, so that field is omitted.
+                            data={"job": "1", "media_id": ss["media_id"],
+                                  "key": ss["align_key"]},
+                            timeout=120,
+                        )
+                        if resp.status_code != 200:
+                            st.error(f"API error {resp.status_code}: {api_error(resp)}")
+                            ss["align_key"] = None
+                            st.stop()
+                        ss["align_job_id"] = resp.json()["job_id"]
+
+                    data = poll_align_job(
+                        ss["align_job_id"],
+                        on_progress=lambda p, stage: paint(45 + int(0.55 * p), stage),
+                    )
+                except requests.RequestException as e:
+                    st.error(f"Could not reach the caption engine: {e}")
+                    ss["align_key"] = None
+                    st.stop()
                 ss["align_job_id"] = None
                 ss["align_key"] = None
                 if data is None:
                     st.stop()
+                paint(100, "Complete", done=True)
+                time.sleep(0.4)
                 ss["align_result"] = data
                 ss["segments"] = [dict(s) for s in data["segments"]]
                 # A new align means new evidence: drop the old inspector payload.
@@ -1522,29 +1563,10 @@ if ss["align_result"] is not None and ss["segments"]:
     # ---------------------------------------------------------------- Step 3: export
     with st.container(border=True, key="card_export"):
         section_header("3", "Export")
+        # Subtitles are burned into the MP4; no separate SRT/VTT downloads.
         srt_content = srt_from_segments(ss["segments"], ss["lang"])
 
-        st.markdown('<div class="subhead">Subtitle files</div>', unsafe_allow_html=True)
-        dl1, dl2 = st.columns(2)
-        with dl1:
-            st.download_button(
-                "Download SRT",
-                data=srt_content.encode("utf-8"),
-                file_name=f"captions_{ss['lang']}.srt",
-                mime="application/x-subrip",
-                width="stretch",
-                icon=":material/subtitles:",
-            )
-        with dl2:
-            st.download_button(
-                "Download VTT",
-                data=vtt_from_srt(srt_content).encode("utf-8"),
-                file_name=f"captions_{ss['lang']}.vtt",
-                mime="text/vtt",
-                width="stretch",
-                icon=":material/closed_caption:",
-            )
-        st.markdown('<div class="subhead">Burn into the video</div>', unsafe_allow_html=True)
+        st.markdown('<div class="subhead">Output</div>', unsafe_allow_html=True)
         _choices = list(RESOLUTIONS.keys())
         if _LOW_CPU:
             _choices = [k for k in _choices if (RESOLUTIONS[k][1] or 0) <= 720]
@@ -1564,9 +1586,7 @@ if ss["align_result"] is not None and ss["segments"]:
         _from_video = source_is_video()
         _vup = bool(ss.get("video_uploaded"))
         if _from_video:
-            if _vup:
-                st.success("Video ready.")
-            else:
+            if not _vup:
                 # Live progress of the direct-to-engine transfer; the host
                 # must not stream it a second time for the render.
                 _video_upload_watch()
@@ -1606,8 +1626,6 @@ if ss["align_result"] is not None and ss["segments"]:
                         # Drop the uploader (and with it the in-memory
                         # file) and swap the preview to the real picture.
                         st.rerun()
-            else:
-                st.success("Video ready.")
 
         # Without the picture there is nothing to burn into, so the render
         # stays locked instead of failing in FFmpeg (it needs a video stream).
@@ -1709,7 +1727,6 @@ if ss["align_result"] is not None and ss["segments"]:
         # It lives in the static dir (streamed from disk with range support),
         # never in this process's memory.
         if ss.get("render_url") and not ss["render_job_id"]:
-            st.success("Video rendered.")
             st.video(ss["render_url"])
             st.markdown(
                 f'<a class="dl-btn" href="{ss["render_url"]}" '

@@ -156,29 +156,46 @@ def _scale_filter(width: int, height: int) -> str:
     )
 
 
-RENDER_MAX_HEIGHT = 720
+RENDER_MAX_LONG_EDGE = 1280  # the same pixel budget as 1280x720 landscape
+
+
+def _even(n: float) -> int:
+    """x264 needs even dimensions; round down so we never exceed the budget."""
+    return max(2, int(n) // 2 * 2)
 
 
 def _clamp_resolution(width: int | None, height: int | None,
                       video_path: str | None = None
                       ) -> tuple[int | None, int | None]:
-    """Keep x264 inside the free host's 512MB.
+    """Keep x264 inside the free host's 512MB WITHOUT changing orientation.
 
     Measured on the real 8-min Al-Hashr clip: 1080p veryfast peaks at 327MB
     RSS, 720p ultrafast at 88MB. On a fractional-core container the extra
-    frame memory plus the base processes is what trips the OOM killer, and a
-    720p source could only be upscaled anyway. "Original" (no explicit size)
-    is clamped too, after probing the source — most phone videos are 1080p."""
+    frame memory plus the base processes is what trips the OOM killer.
+
+    The old clamp always returned (1280, 720) — for a portrait phone video
+    that letterboxed a ~400px-wide sliver into a wide black frame, which is
+    why downloads came out "tiny and weird". 720x1280 has exactly the same
+    pixel count, so capping the LONG edge keeps the memory bounded while a
+    portrait source stays portrait. "Original" is clamped the same way,
+    after probing the source. Full-core hosts are untouched."""
     if _cpu_quota() >= 1.0:
         return width, height
+    src_w, src_h = probe_video_size(video_path) if video_path else (0, 0)
+    portrait = src_h > src_w and src_h > 0
     if width and height:
-        if int(height) > RENDER_MAX_HEIGHT:
-            return 1280, RENDER_MAX_HEIGHT
-        return width, height
-    if video_path:
-        _, src_h = probe_video_size(video_path)
-        if src_h > RENDER_MAX_HEIGHT:
-            return 1280, RENDER_MAX_HEIGHT
+        w, h = int(width), int(height)
+        # The UI offers landscape labels; a portrait clip must become a
+        # portrait render, not a small strip in the middle of a wide canvas.
+        if portrait and w > h:
+            w, h = h, w
+        if max(w, h) > RENDER_MAX_LONG_EDGE:
+            scale = RENDER_MAX_LONG_EDGE / max(w, h)
+            w, h = _even(w * scale), _even(h * scale)
+        return w, h
+    if src_w and src_h and max(src_w, src_h) > RENDER_MAX_LONG_EDGE:
+        scale = RENDER_MAX_LONG_EDGE / max(src_w, src_h)
+        return _even(src_w * scale), _even(src_h * scale)
     return width, height
 
 

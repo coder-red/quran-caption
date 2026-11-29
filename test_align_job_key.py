@@ -102,3 +102,20 @@ def test_app_resumes_the_job_through_session_state():
     # the render button is unlocked by polling the engine's status.
     assert "_video_upload_watch()" in src
     assert "video_prefetch" not in src
+
+
+def test_generate_button_becomes_the_progress_bar():
+    """One click: the Generate button fills as the direct upload lands and
+    the align runs. No 'press Generate again' round trip, no separate
+    st.progress/status widget competing for screen space."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(root, "frontend", "app.py"), encoding="utf-8-sig") as f:
+        src = f.read()
+    assert "Press Generate again" not in src
+    assert "def generate_button_html(" in src
+    assert 'class="genbar-fill"' in src
+    # The click sets the key unconditionally, then waits for the upload
+    # inside the same run instead of asking for a second click.
+    assert "if generate:\n" in src
+    assert "while carrier_mode() and not align_src_ready():" in src
+    assert "on_progress=lambda p, stage:" in src

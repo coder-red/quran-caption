@@ -1654,10 +1654,6 @@ _WBW_STOP = set(
     "a an the of to in on at by for from with and or nor but is are was were "
     "be been will would shall he she it they we you i his her its their our "
     "your this that these those not there as than so yet".split())
-_WBW_CUT_STOP = set(
-    "the a an this that these those its his her their our your and or but "
-    "so".split())
-
 
 def _wbw_norm(text: str) -> list[str]:
     s = (text or "").lower()
@@ -1772,6 +1768,30 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
         expected.append((cum + (b - a) / 2) / total_ar * n)
         cum += b - a
 
+    # A caption ending on "the...", "...from", "...is" reads as cut off.
+    # The old cut penalty covered only a handful of articles, so 38 of 178
+    # live cues ended on a dangling word. Prefer a clause break, punish every
+    # incomplete ending, and never cut inside a bracketed gloss.
+    depth = [0] * (n + 1)
+    for j in range(1, n + 1):
+        tok = en_words[lo + j - 1]
+        depth[j] = depth[j - 1] + tok.count("[") - tok.count("]")
+
+    def cut_bonus(j: int) -> float:
+        if j >= n:
+            return 0.0
+        word = en_words[lo + j - 1]
+        stem = stems[j - 1]
+        bonus = 2.5 if _ends_clause(word) else 0.0
+        if stem in _EN_DANGLING:
+            bonus -= 9.0
+        elif stem in _EN_LIGHT:
+            # "Whatever is" beats a one-word "Whatever" caption.
+            bonus -= 4.0
+        if depth[j] != 0:
+            bonus -= 25.0
+        return bonus
+
     neg = float("-inf")
     dp = [[neg] * (n + 1) for _ in range(k + 1)]
     back = [[0] * (n + 1) for _ in range(k + 1)]
@@ -1796,10 +1816,11 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
                          - 0.55 * (j - i))
                 if content and len(got_c) == len(content):
                     score += 1.5
-                if j < n and stems[j - 1] in _WBW_CUT_STOP:
-                    # "You do not see in the" — an article or conjunction at
-                    # the end reads cut off; the next cue can take it.
-                    score -= 1.2
+                score += cut_bonus(j)
+                if j - i == 1:      # a one-word caption flashes by
+                    score -= 4.0
+                elif j - i == 2:
+                    score -= 1.0
                 score -= 0.35 * abs((i + j) / 2.0 - expected[c])
                 if base + score > dp[c + 1][j]:
                     dp[c + 1][j] = base + score
@@ -1812,6 +1833,9 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
         j = back[c][j]
         bounds.append(j)
     bounds.reverse()
+    # Keep the partition contiguous: concatenating the cues must reproduce the
+    # translation word for word (a repeated phrase would break that invariant,
+    # even if it looked nicer on one crowded cue).
     return [(lo + bounds[c], lo + bounds[c + 1]) for c in range(k)]
 
 

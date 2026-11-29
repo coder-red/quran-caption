@@ -10,6 +10,9 @@ import pytest
 
 from backend.segmenter import (
     _EN_DANGLING,
+    _gloss_cue_chunks,
+    _qud_cue_english,
+    load_word_glosses,
     MIN_GAP,
     WORD_CUE_GAP,
     WORD_CUE_WORDS,
@@ -280,6 +283,63 @@ def test_a_squeezed_cue_keeps_recitation_order_when_carried_forward():
     assert len(out) == 1, out
     assert out[0]["text_ar"].split()[0] == "الكوثر", out[0]["text_ar"]
     assert out[0]["text_en"].startswith("al-Kawthar"), out[0]["text_en"]
+
+
+def _qud_cues(key, n_cues=4):
+    """Cues covering a whole ayah in order, like QUD's word-referenced runs."""
+    surah, ayah = (int(x) for x in key.split(":"))
+    ar = load_ayah_texts()[key].split()
+    step = len(ar) / n_cues
+    cues = []
+    for i in range(n_cues):
+        a = int(i * step)
+        b = int((i + 1) * step) if i + 1 < n_cues else len(ar)
+        cues.append({"surah": surah, "ayah": ayah, "start": i * 0.9,
+                     "end": i * 0.9 + 0.8, "text_ar": " ".join(ar[a:b]),
+                     "text_en": ""})
+    return cues
+
+
+def _ends_dangling(text):
+    shown = text.split()
+    return bool(shown) and len(shown) > 1 and \
+        shown[-1].strip("[]()\"'“”‘’").lower() in _EN_DANGLING
+
+
+def test_gloss_chunks_never_leave_a_caption_on_a_half_word():
+    """The QUD gloss DP used to end 38 of 178 live cues on 'in', 'from',
+    'they'... — the English half of 'sync looks almost right but stops on an
+    incomplete word'. A clause break is preferred and an incomplete ending
+    is expensive; chunks stay contiguous and complete."""
+    key = "59:2"
+    en_words = load_english_texts()[key].split()
+    glosses = load_word_glosses()[key]
+    ar_words = load_ayah_texts()[key].split()
+    ranges = [(i * 2, min((i + 1) * 2, len(ar_words)))
+              for i in range((len(ar_words) + 1) // 2)]
+    chunks = _gloss_cue_chunks(en_words, glosses, ranges, 0, len(en_words))
+    assert chunks and len(chunks) == len(ranges)
+    assert chunks[0][0] == 0 and chunks[-1][1] == len(en_words)
+    for a, b in zip(chunks, chunks[1:]):
+        assert a[1] == b[0], chunks
+    for a, b in chunks:
+        assert b > a, chunks
+        assert not _ends_dangling(" ".join(en_words[a:b])), (a, b, en_words[a:b])
+        assert b - a > 1, (a, b, en_words[a:b])
+
+
+def test_qud_cues_carry_complete_translation_phrases():
+    """End-to-end on a real ayah: every cue has text, translations advance in
+    order, and none stops on a dangling function word."""
+    key = "59:1"
+    cues = _qud_cues(key)
+    _qud_cue_english(cues, {key: load_ayah_texts()[key]},
+                     {key: load_english_texts()[key]})
+    assert all(c["text_en"].strip() for c in cues), cues
+    assert not any(_ends_dangling(c["text_en"]) for c in cues), \
+        [c["text_en"] for c in cues]
+    words = " ".join(c["text_en"] for c in cues).split()
+    assert words[0] == "Whatever" and words[-1] == "Wise.", words
 
 
 if __name__ == "__main__":

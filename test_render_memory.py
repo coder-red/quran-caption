@@ -49,6 +49,27 @@ def test_original_720p_source_is_left_alone(monkeypatch):
     assert renderer._clamp_resolution(None, None, "clip.mp4") == (None, None)
 
 
+def test_portrait_source_stays_portrait_and_fills_the_frame(monkeypatch):
+    """A 1080x1920 phone clip used to become a ~405x720 sliver in a 1280x720
+    black canvas. 720x1280 is the same pixel budget, but a usable portrait."""
+    monkeypatch.setattr(renderer, "_cpu_quota", lambda: 0.1)
+    monkeypatch.setattr(renderer, "probe_video_size", lambda p: (1080, 1920))
+    assert renderer._clamp_resolution(None, None, "clip.mp4") == (720, 1280)
+
+
+def test_portrait_source_swaps_the_ui_resolution_labels(monkeypatch):
+    monkeypatch.setattr(renderer, "_cpu_quota", lambda: 0.1)
+    monkeypatch.setattr(renderer, "probe_video_size", lambda p: (1080, 1920))
+    assert renderer._clamp_resolution(1280, 720, "clip.mp4") == (720, 1280)
+    assert renderer._clamp_resolution(854, 480, "clip.mp4") == (480, 854)
+
+
+def test_portrait_scale_filter_has_no_letterbox(monkeypatch):
+    vf = renderer._scale_filter(720, 1280)
+    assert "scale=720:1280:" in vf
+    assert "pad=720:1280:" in vf
+
+
 def test_a_full_core_host_is_untouched(monkeypatch):
     monkeypatch.setattr(renderer, "_cpu_quota", lambda: 4.0)
     monkeypatch.setattr(renderer, "probe_video_size", lambda p: (1920, 1080))
@@ -140,8 +161,8 @@ def test_render_bytes_never_flow_through_the_app_process():
     assert "render_bytes" not in src
     assert "publish_render(" in src
     assert 'st.video(ss["render_url"])' in src
-    # Only SRT/VTT go through download_button (small, encoded in the script).
-    assert src.count("st.download_button") == 2
+    # No SRT/VTT buttons: subtitles are burned into the MP4 only.
+    assert "st.download_button" not in src
     assert "Download MP4" in src
 
 
