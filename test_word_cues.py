@@ -342,5 +342,30 @@ def test_qud_cues_carry_complete_translation_phrases():
     assert words[0] == "Whatever" and words[-1] == "Wise.", words
 
 
+def test_reference_clip_style_shows_complete_clauses():
+    """21:87 reference clip: 'and thought that We would not decree [anything]
+    upon him.' is one caption, not three proportional word-count fragments.
+    A clause may be held over the cues that recite it, but never chopped."""
+    key = "21:87"
+    ar = load_ayah_texts()[key].split()
+    en = load_english_texts()[key]
+    cues = []
+    for i in range(9):
+        a = int(i * len(ar) / 9)
+        b = int((i + 1) * len(ar) / 9) if i + 1 < 9 else len(ar)
+        cues.append({"surah": 21, "ayah": 87, "start": i, "end": i + 0.8,
+                     "text_ar": " ".join(ar[a:b]), "text_en": ""})
+    _qud_cue_english(cues, {key: " ".join(ar)}, {key: en})
+    shown = [c["text_en"] for c in cues]
+    assert "And [mention] the man of the fish," in shown, shown
+    assert any("when he went off in anger and thought that We would not "
+               "decree [anything]" in t for t in shown), shown
+    assert all(not _ends_dangling(t) for t in shown), shown
+    # the translation advances monotonically through the ayah
+    en_words = en.split()
+    positions = [en_words.index(t.split()[0]) for t in shown if t.split()]
+    assert positions == sorted(positions), shown
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

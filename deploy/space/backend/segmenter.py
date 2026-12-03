@@ -615,6 +615,8 @@ def _ends_clause(word: str) -> bool:
 _EN_DANGLING = set(
     "a an the of to in on at by for from with into onto upon among between "
     "through during without within about against over under above below as "
+    "except besides regarding concerning despite toward towards along across "
+    "beyond throughout unless "
     "than and or nor but so yet who whom whose which that what when where "
     "while because if though although since until its his her their our your "
     "my this these those there here he she it they we you i him them us me "
@@ -1839,6 +1841,82 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
     return [(lo + bounds[c], lo + bounds[c + 1]) for c in range(k)]
 
 
+def _split_span(en_words: list[str], a: int, b: int) -> int | None:
+    """Best internal cut of an over-long English clause, or None if too short."""
+    if b - a < 8:
+        return None
+    best = None
+    for j in range(a + 4, b - 3):
+        w = en_words[j - 1].strip("[]()\"'“”‘’.,;:!?-").lower()
+        cost = abs(j - (a + b) // 2) * 0.4
+        if w in _EN_DANGLING or w in _EN_LIGHT:
+            cost += 10.0
+        if w in _EN_OPENERS:
+            cost -= 2.0
+        if best is None or cost < best[0]:
+            best = (cost, j)
+    return best[1] if best else None
+
+
+def _clause_spans(en_words: list[str], lo: int, hi: int,
+                  min_spans: int = 1) -> list[tuple[int, int]]:
+    """Complete-phrase slices of en_words[lo:hi] for on-screen captions.
+
+    The QUD aligner gives exact word times, so the temptation is to give every
+    cue a proportional slice of the translation. That is what made captions
+    read "There is no deity" / "except You;" / "are You. Indeed," on 21:87,
+    where the reference clip shows one whole clause. Here the translation is
+    partitioned into complete clauses first; cues that recite inside the same
+    clause share it, and long clauses are split at a natural internal boundary
+    only when needed for the English to keep advancing with the voice."""
+    if hi <= lo:
+        return []
+    bounds = [lo]
+    for j in range(lo + 1, hi):
+        if _ends_clause(en_words[j - 1]):
+            bounds.append(j)
+    bounds.append(hi)
+
+    # "Indeed," on its own is not a caption. Merge a short clause forward.
+    merged: list[int] = [bounds[0]]
+    for b in bounds[1:-1]:
+        if b - merged[-1] < 4 and bounds[-1] - b >= 4:
+            continue
+        merged.append(b)
+    merged.append(bounds[-1])
+    spans = [(merged[i], merged[i + 1]) for i in range(len(merged) - 1)]
+
+    # Split the longest span until there are enough phrases to advance every
+    # ~2 cues. Never cut near a function word or inside a bracketed gloss.
+    while len(spans) < min_spans:
+        longest = max(spans, key=lambda s: s[1] - s[0])
+        cut = _split_span(en_words, *longest)
+        if cut is None:
+            break
+        spans.remove(longest)
+        spans.extend([(longest[0], cut), (cut, longest[1])])
+        spans.sort()
+
+    # A cut can still land on a pronoun/helper ("... Indeed, I"). Shift that
+    # boundary back so neither caption ends on a half phrase.
+    for _ in range(len(spans)):
+        fixed = False
+        for i in range(len(spans) - 1):
+            a, b = spans[i]
+            word = en_words[b - 1].strip("[]()\"'“”‘’.,;:!?-").lower()
+            if word in _EN_DANGLING or word in _EN_LIGHT:
+                if b - a > 4:
+                    spans[i] = (a, b - 1)
+                    spans[i + 1] = (b - 1, spans[i + 1][1])
+                else:
+                    spans[i:i + 2] = [(a, spans[i + 1][1])]
+                fixed = True
+                break
+        if not fixed:
+            break
+    return spans
+
+
 def _qud_cue_english(segments: list[dict], texts_ar: dict,
                      texts_en: dict) -> None:
     """Assign each cue its own slice of the ayah translation, once, at the
@@ -1891,24 +1969,27 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
         gl = glosses.get(f"{surah}:{ayah}")
         if gl and len(gl) == n_ar:
             lo, hi = _run_english_edges(en_words, gl, n_ar, first, last)
-            chunks = _gloss_cue_chunks(
-                en_words, gl, [(a, b) for _c, a, b in items], lo, hi)
-            if chunks:
-                for (cue, _a, _b), (ca, cb) in zip(items, chunks):
-                    cue["text_en"] = " ".join(en_words[ca:cb])
-                continue
-        f = min(round(first * len(en_words) / n_ar), len(en_words) - 1)
-        l = max(f + 1, round(last * len(en_words) / n_ar))
-        # The run's outer edges keep whole clauses (a clip that starts
-        # mid-ayah must not start its translation mid-sentence).
-        f = min(_en_clause_span(en_words, f, f + 1)[0], l - 1)
-        l = _en_clause_span(en_words, max(f, l - 1), l)[1]
-        sub = en_words[f:l]
-        chunks = _en_chunks(
-            sub, [len((c.get("text_ar") or "").split()) for c, _, _ in items])
+        else:
+            f = min(round(first * len(en_words) / n_ar), len(en_words) - 1)
+            l = max(f + 1, round(last * len(en_words) / n_ar))
+            # Outer edges keep whole clauses: a clip starting mid-ayah must
+            # not begin its translation mid-sentence.
+            f = min(_en_clause_span(en_words, f, f + 1)[0], l - 1)
+            l = _en_clause_span(en_words, max(f, l - 1), l)[1]
+            lo, hi = f, l
+
+        # Complete clauses, advancing about every two cues. Cues reciting
+        # inside one clause share its translation instead of each getting a
+        # chopped proportional slice ("There is no deity" / "except You;").
+        k = len(items)
+        spans = _clause_spans(en_words, lo, hi, min_spans=max(2, (k + 1) // 2))
+        while len(spans) > k:  # every phrase must be shown at least once
+            i = min(range(len(spans) - 1),
+                    key=lambda j: spans[j + 1][0] - spans[j][0])
+            spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
         for i, (cue, _a, _b) in enumerate(items):
-            ca, cb = _chunk_at(chunks, i, len(items))
-            cue["text_en"] = " ".join(sub[ca:cb])
+            ca, cb = spans[min(len(spans) - 1, (i * len(spans)) // k)]
+            cue["text_en"] = " ".join(en_words[ca:cb])
 
 
 def _qud_breath_runs(silence_runs, words) -> list[tuple[float, float]]:

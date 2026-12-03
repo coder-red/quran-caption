@@ -394,6 +394,26 @@ def _cues_of(segments, needle):
     return [c for c in segments if needle and needle in c["text_ar"]]
 
 
+def assert_complete_phrases(expected, cues):
+    """Each cue shows one complete, contiguous phrase of the ayah translation.
+    A phrase can be held over two cues while that part is being recited, so
+    concatenation is no longer one-to-one — but every word is shown, in order,
+    and no cue reads mid-phrase."""
+    covered = [False] * len(expected)
+    last = -1
+    for cue in cues:
+        words = cue["text_en"].split()
+        assert words, cue
+        start = next((i for i in range(len(expected) - len(words) + 1)
+                      if expected[i:i + len(words)] == words), None)
+        assert start is not None, (cue["text_en"], expected)
+        assert start >= last, (start, last, cue["text_en"])
+        last = start
+        for i in range(start, start + len(words)):
+            covered[i] = True
+    assert all(covered), expected
+
+
 def test_english_within_a_cue_is_the_translation_of_its_arabic():
     qs = [_qseg(67, 8, 1, 3, t0=0.0), _qseg(67, 8, 4, 4, t0=3.0),
           _qseg(67, 8, 5, 7, t0=5.0), _qseg(67, 8, 8, 10, t0=9.0),
@@ -438,9 +458,8 @@ def test_every_ayah_cue_has_english_and_none_ends_dangling():
         assert cues
         for cue in cues:
             assert cue["text_en"].strip(), cue
-        shown = " ".join(c["text_en"] for c in cues).split()
         expected = texts_en[f"67:{ayah}"].split()
-        assert shown == expected, (ayah, shown, expected)
+        assert_complete_phrases(expected, cues)
         for cue in cues[:-1]:
             last = cue["text_en"].split()[-1].strip(".,;:!?\"'“”‘’()[]").lower()
             assert last not in {"the", "a", "an", "of", "and", "or", "but"},                 cue["text_en"]
@@ -474,10 +493,18 @@ def test_missing_gloss_data_falls_back_to_a_complete_translation(monkeypatch):
     qs = [_qseg(67, 8, 1, 3, t0=0.0), _qseg(67, 8, 4, 4, t0=3.0),
           _qseg(67, 8, 5, 7, t0=5.0)]
     segments, _ = segments_from_qud_alignment(qs, [], [])
-    shown = " ".join(c["text_en"] for c in segments).split()
     expected = load_english_texts()["67:8"].split()
-    assert shown == expected[:len(shown)], shown
-    assert all(c["text_en"].strip() for c in segments)
+    # A missing-gloss ayah still gets complete phrases, in order — the clip
+    # stops before the ayah's end, so only its recited part is covered.
+    starts = []
+    for cue in segments:
+        words = cue["text_en"].split()
+        assert words
+        start = next((i for i in range(len(expected) - len(words) + 1)
+                      if expected[i:i + len(words)] == words), None)
+        assert start is not None, cue["text_en"]
+        starts.append(start)
+    assert starts == sorted(starts), starts
 
 
 # ---------------------------------------------------------------------------
