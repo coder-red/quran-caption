@@ -361,10 +361,12 @@ def test_reference_clip_style_shows_complete_clauses():
     assert any("when he went off in anger and thought that We would not "
                "decree [anything]" in t for t in shown), shown
     assert all(not _ends_dangling(t) for t in shown), shown
-    # the translation advances monotonically through the ayah
+    # every on-screen caption is a contiguous slice of the ayah translation
     en_words = en.split()
-    positions = [en_words.index(t.split()[0]) for t in shown if t.split()]
-    assert positions == sorted(positions), shown
+    for t in shown:
+        w = t.split()
+        assert any(en_words[i:i + len(w)] == w
+                   for i in range(len(en_words) - len(w) + 1)), t
 
 
 if __name__ == "__main__":

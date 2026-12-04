@@ -1843,7 +1843,10 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
 
 def _split_span(en_words: list[str], a: int, b: int) -> int | None:
     """Best internal cut of an over-long English clause, or None if too short."""
-    if b - a < 8:
+    # A 16-word clause is still one thought ("...decree [anything] upon
+    # him.") — splitting it leaves a caption starting on "upon him.". Only
+    # longer stretches are worth cutting inside.
+    if b - a < 16:
         return None
     best = None
     for j in range(a + 4, b - 3):
@@ -1877,11 +1880,16 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
             bounds.append(j)
     bounds.append(hi)
 
-    # "Indeed," on its own is not a caption. Merge a short clause forward.
+    # A tail like "upon him." or "Indeed," is not a caption on its own. Fold
+    # it into the clause it completes (backwards) when that clause is still a
+    # readable length — "decree [anything] upon him." is one thought. Only a
+    # short OPENING fragment needs to be merged forwards.
     merged: list[int] = [bounds[0]]
     for b in bounds[1:-1]:
-        if b - merged[-1] < 4 and bounds[-1] - b >= 4:
-            continue
+        if b - merged[-1] < 4:
+            prev_start = merged[-2] if len(merged) > 1 else merged[0]
+            if b - prev_start <= 18 or len(merged) == 1:
+                continue
         merged.append(b)
     merged.append(bounds[-1])
     spans = [(merged[i], merged[i + 1]) for i in range(len(merged) - 1)]
@@ -1903,6 +1911,8 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
         fixed = False
         for i in range(len(spans) - 1):
             a, b = spans[i]
+            if _ends_clause(en_words[b - 1]):
+                continue  # a sentence/clause break is a complete ending
             word = en_words[b - 1].strip("[]()\"'“”‘’.,;:!?-").lower()
             if word in _EN_DANGLING or word in _EN_LIGHT:
                 if b - a > 4:

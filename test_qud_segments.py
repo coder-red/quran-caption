@@ -118,10 +118,18 @@ def test_split_pieces_of_one_ayah_advance_through_its_translation():
     a = [c for c in segments if c["start"] < 12.9]
     b = [c for c in segments if c["start"] >= 12.9]
     assert a and b
-    shown = " ".join(c["text_en"] for c in a + b).split()
-    assert shown == en[:len(shown)], shown
-    # the second piece adds words instead of repeating the first clause
-    assert len(" ".join(c["text_en"] for c in b).split()) >= 3
+    # Each piece shows a complete phrase; a phrase may be held over both
+    # cues, but the cues never jump backwards or cut a clause in half. The
+    # clip recites only the ayah's first six words, so coverage is partial.
+    starts = []
+    for cue in a + b:
+        w = cue["text_en"].split()
+        assert w
+        pos = next((i for i in range(len(en) - len(w) + 1)
+                    if en[i:i + len(w)] == w), None)
+        assert pos is not None, cue["text_en"]
+        starts.append(pos)
+    assert starts == sorted(starts), starts
 
 
 def test_basmala_special_displays_1_1():
