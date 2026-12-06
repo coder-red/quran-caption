@@ -1916,7 +1916,13 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
     # short OPENING fragment needs to be merged forwards.
     merged: list[int] = [bounds[0]]
     for b in bounds[1:-1]:
-        if b - merged[-1] < 4:
+        clause_len = b - merged[-1]
+        tail_len = bounds[-1] - b
+        # short tail after `b` ("the Wise.", "upon him.") -> fold it backward
+        if tail_len < 4:
+            continue
+        # short clause before `b` -> fold it backward if still readable
+        if clause_len < 4:
             prev_start = merged[-2] if len(merged) > 1 else merged[0]
             if b - prev_start <= 18 or len(merged) == 1:
                 continue
