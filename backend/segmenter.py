@@ -2033,15 +2033,75 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             i = min(range(len(spans) - 1),
                     key=lambda j: spans[j + 1][0] - spans[j][0])
             spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
-        assign = _assign_spans_to_cues(items, spans, lo, hi, last - first)
+        ar_en_pos = None
+        if gl and len(gl) == n_ar:
+            ar_en_pos = _ar_to_en_pos(gl, en_words, n_ar)
+        assign = _assign_spans_to_cues(
+            items, spans, lo, hi, last - first, ar_en_pos, first)
         for i, (cue, _a, _b) in enumerate(items):
             ca, cb = spans[assign[i]]
             cue["text_en"] = " ".join(en_words[ca:cb])
 
 
+def _ar_to_en_pos(gloss: list[str], en_words: list[str],
+                  n_ar: int) -> list[int]:
+    """Monotone map: canon Arabic word index -> English word index (word-level
+    gloss evidence). Unmatched words interpolate; result non-decreasing. This is
+    the pivot Quran Caption calls 'trim translation to match recited Arabic'.
+    It cannot fix translations that reorder words; callers keep monotone +
+    gap-free ordering as a safety net."""
+    n_en = len(en_words)
+    if n_ar <= 0 or n_en <= 0:
+        return [0] * max(0, n_ar)
+    gstems = [set(_wbw_stem(t) for t in _wbw_norm(g)) for g in gloss]
+    estems = [_wbw_stem(w) for w in en_words]
+    NEG = float("-inf")
+    dp = [[NEG] * (n_en + 1) for _ in range(n_ar + 1)]; dp[0][0] = 0.0
+    bt = [[None] * (n_en + 1) for _ in range(n_ar + 1)]
+    for i in range(n_ar + 1):
+        for j in range(n_en + 1):
+            if i == 0 and j == 0:
+                continue
+            best = NEG; back = None
+            if i > 0 and j > 0:
+                sc = 1.0 if estems[j - 1] in gstems[i - 1] else -0.35
+                if dp[i - 1][j - 1] + sc > best:
+                    best = dp[i - 1][j - 1] + sc; back = (i - 1, j - 1)
+            if i > 0 and dp[i - 1][j] - 0.12 > best:
+                best = dp[i - 1][j] - 0.12; back = (i - 1, j)
+            if j > 0 and dp[i][j - 1] - 0.12 > best:
+                best = dp[i][j - 1] - 0.12; back = (i, j - 1)
+            dp[i][j] = best; bt[i][j] = back
+    assigned: list[int | None] = [None] * n_ar
+    i, j = n_ar, n_en
+    while i > 0 or j > 0:
+        prev = bt[i][j]
+        if prev is None:
+            break
+        pi, pj = prev
+        if pi == i - 1 and pj == j - 1:
+            assigned[i - 1] = j - 1
+        i, j = pi, pj
+    known = [(k, a) for k, a in enumerate(assigned) if a is not None]
+    for i in range(n_ar):
+        if assigned[i] is None:
+            left = max([k for k, _ in known if k < i], default=-1)
+            right = min([k for k, _ in known if k > i], default=n_ar)
+            lj = assigned[left] if left >= 0 else 0
+            rj = assigned[right] if right < n_ar else n_en - 1
+            assigned[i] = (round(lj + (rj - lj) * (i - left) / (right - left))
+                           if right > left + 1 else lj)
+    out: list[int] = []; last = 0
+    for a in assigned:
+        a = max(last, min(int(a or 0), n_en - 1)); out.append(a); last = a
+    return out
+
+
 def _assign_spans_to_cues(items: list[tuple[dict, int, int]],
                           spans: list[tuple[int, int]],
-                          lo: int, hi: int, n_ar_span: int) -> list[int]:
+                          lo: int, hi: int, n_ar_span: int,
+                          ar_en_pos: list[int] | None = None,
+                          first: int = 0) -> list[int]:
     """Which English span each Arabic cue shows. Cue-count order alone misplaces
     English when a short Arabic cue ends a clause (41:31: `...الأخرةۖ` would jump
     to the next clause). Use the recited Arabic range `_a`,`_b` per cue: map its
@@ -2064,6 +2124,11 @@ def _assign_spans_to_cues(items: list[tuple[dict, int, int]],
             continue
         centre_ar = (a + b) / 2.0 - items[0][1]
         centre_en = lo + (centre_ar / n_ar_span) * width
+        if (ar_en_pos is not None and 0 <= a < len(ar_en_pos)
+                and 0 < b <= len(ar_en_pos) and b > a):
+            left = ar_en_pos[a]
+            right = ar_en_pos[b - 1] + 1
+            centre_en = (left + right) / 2.0
         idx = m - 1
         for s, (sa, sb) in enumerate(spans):
             if sa <= centre_en < sb:
