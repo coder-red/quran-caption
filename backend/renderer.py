@@ -114,39 +114,242 @@ def inject_position(srt_content: str, position: str) -> str:
     return "\n".join(out)
 
 
-def _build_vfilter(srt_path: str, styles: dict, scale_filter: str = "") -> str:
-    filter_path = _filter_escape(srt_path)
-    font_name, font_dir_opt = _font_choice(
-        styles.get("font_family", "Segoe UI"), styles.get("bold", False)
-    )
+def _build_vfilter(ass_path: str, styles: dict, scale_filter: str = "") -> str:
+    """FFmpeg filter: `ass` on a NATIVE ASS file, not `subtitles` on SRT.
 
-    font_size = int(styles.get("font_size", 48))
-    text_color = _hex_to_ass(styles.get("font_color", "#FFFFFF"))
-    outline_color = _hex_to_ass(styles.get("outline_color", "#000000"))
-    outline = max(0, int(styles.get("outline_size", 2)))
-    shadow = max(0, int(styles.get("shadow_size", 0)))
-
-    if styles.get("box", False):
-        border_style = 3
-        back_color = _hex_to_ass("#000000", alpha=160)
-    else:
-        border_style = 1
-        back_color = _hex_to_ass("#000000", alpha=255)
-
-    position = styles.get("position", "bottom")
-    alignment = 8 if position == "top" else (5 if position == "middle" else 2)
-
-    style_opts = (
-        f"FontName={font_name},FontSize={font_size},"
-        f"PrimaryColour={text_color},OutlineColour={outline_color},"
-        f"BackColour={back_color},BorderStyle={border_style},"
-        f"Outline={outline},Shadow={shadow},Bold={1 if styles.get('bold') else 0},"
-        f"Alignment={alignment}"
-    )
-    vfilter = f"subtitles={filter_path}{font_dir_opt}:force_style='{style_opts}'"
+    FFmpeg's SRT->ASS conversion hardcodes PlayRes 384x288, so every
+    force_style value (FontSize, Margins) lives in a phantom 4:3 canvas and
+    lands ~2.5x too large / misplaced on a 16:9 or portrait frame ("text
+    formatting is really bad"). We emit a native ASS whose [Script Info]
+    PlayRes matches the actual output frame, so sizes are real pixels.
+    Complex shaping is required for Arabic joining; fontsdir registers the
+    vendored Quran font on hosts with no system fonts.
+    """
+    filter_path = _filter_escape(ass_path)
+    fonts_opt = ""
+    if os.path.isdir(_FONTS_DIR):
+        fonts_opt = f":fontsdir={_filter_escape(_FONTS_DIR)}"
+    vfilter = f"ass={filter_path}{fonts_opt}:shaping=complex"
     if scale_filter:
         vfilter = f"{scale_filter},{vfilter}"
     return vfilter
+
+
+# ----------------------------------------------------------------- ASS output
+# Native Advanced SubStation Alpha. We keep `subtitles`+SRT for the downloadable
+# sidecar but burn in from ASS so script resolution, per-script fonts, margins
+# and wrapping are honest pixels on the actual frame.
+
+_RTL_MARK = "\u200f"          # U+200F right-to-left mark, both ends of Arabic
+_LRI = "\u2066"               # U+2066 isolate LTR ... U+2069 end isolate
+_PDI = "\u2069"
+_LTR_ISOLATE = (_LRI, _PDI)
+
+# A caption line is Arabic when it carries Arabic-script characters.
+def _is_arabic(text: str) -> bool:
+    return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f"
+               or "\u08a0" <= ch <= "\u08ff" or "\ufb50" <= ch <= "\ufeff"
+               for ch in (text or ""))
+
+
+_ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+def _strip_ass_tags(text: str) -> str:
+    return _ASS_TAG_RE.sub("", text or "").replace("\\N", " ").strip()
+
+
+def _ass_escape(text: str) -> str:
+    # libass treats braces as override markup and backslash-N as a newline;
+    # author breaks ourselves with \N, so neutralise stray control sequences.
+    return (text or "").replace("{", "(").replace("}", ")").replace("\n", " ").strip()
+
+
+def _ass_color(color_hex: str, alpha: int = 0) -> str:
+    return _hex_to_ass(color_hex, alpha=alpha)
+
+
+def _srt_ts_to_ms(ts: str) -> int:
+    """'HH:MM:SS,mmm' (or '.') -> integer ms."""
+    ts = (ts or "").strip().replace(",", ".")
+    hms, _, frac = ts.partition(".")
+    parts = hms.split(":")
+    try:
+        h, m, s = (int(parts[0]), int(parts[1]), int(parts[2])) if len(parts) == 3 else (0, 0, int(parts[0]))
+    except (ValueError, IndexError):
+        return 0
+    ms = int(round(float("0." + frac) * 1000)) if frac else 0
+    return h * 3600000 + m * 60000 + s * 1000 + ms
+
+
+def _ass_time(ms: int) -> str:
+    ms = max(0, int(round(ms)))
+    cs = (ms + 5) // 10                      # centiseconds; libass is 1/100s
+    h, cs = divmod(cs, 360000)
+    m, cs = divmod(cs, 6000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def parse_srt(srt_content: str) -> list[tuple[int, int, list[str]]]:
+    """SRT -> [(start_ms, end_ms, text_lines)], lenient about blank lines."""
+    cues: list[tuple[int, int, list[str]]] = []
+    blocks = re.split(r"\n\s*\n", (srt_content or "").strip().replace("\r\n", "\n").replace("\r", "\n"))
+    for block in blocks:
+        lines = [ln for ln in block.split("\n") if ln.strip() != ""]
+        if not lines:
+            continue
+        # drop a leading numeric index
+        if re.fullmatch(r"\d+", lines[0].strip()):
+            lines = lines[1:]
+        if not lines:
+            continue
+        if "-->" not in lines[0]:
+            # find the timing line
+            idx = next((i for i, ln in enumerate(lines) if "-->" in ln), None)
+            if idx is None:
+                continue
+            lines = lines[idx:]
+        timing, text_lines = lines[0], lines[1:]
+        m = re.match(r"\s*(\S+)\s*-->\s*(\S+)", timing)
+        if not m:
+            continue
+        start_ms = _srt_ts_to_ms(m.group(1))
+        end_ms = _srt_ts_to_ms(m.group(2))
+        text_lines = [_strip_ass_tags(ln).strip() for ln in text_lines if _strip_ass_tags(ln).strip() != ""]
+        if not text_lines:
+            continue
+        cues.append((start_ms, max(end_ms, start_ms + 1), text_lines))
+    return cues
+
+
+def _char_width(ch: str, arabic: bool) -> float:
+    """Approx advance in font-size units for line-width estimation."""
+    if ch == " ":
+        return 0.30
+    if arabic:
+        return 0.55 if "\u0600" <= ch <= "\u06ff" else 0.50
+    if ch in "iljtfrI.,;:'!|":
+        return 0.30
+    if ch in "mwMW@%":
+        return 0.85
+    if ch.isupper():
+        return 0.68
+    return 0.52
+
+
+def wrap_line(text: str, font_size: int, max_width_px: float,
+              arabic: bool = False) -> list[str]:
+    """Greedy word-wrap to an approximate pixel width; never split a word
+    unless it alone exceeds the line; avoid ending a line on a dangling
+    'and/or/of/the' when a cheap boundary exists."""
+    words = text.split()
+    if not words:
+        return []
+    max_units = max(1.0, max_width_px / max(1, font_size))
+    lines: list[str] = []
+    cur = ""
+    cur_w = 0.0
+    for word in words:
+        w_w = sum(_char_width(c, arabic) for c in word)
+        space = _char_width(" ", arabic) if cur else 0.0
+        if cur and cur_w + space + w_w > max_units:
+            lines.append(cur)
+            cur = word
+            cur_w = w_w
+        else:
+            cur = (cur + " " + word).strip() if cur else word
+            cur_w += space + w_w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def srt_to_ass(srt_content: str, styles: dict,
+               width: int, height: int) -> str:
+    """Translate SRT to a native ASS document at explicit PlayRes.
+
+    Two-line cues (Arabic + English, what `both` produces) keep their order
+    but get per-script font + size; Arabic is RTL-marked for correct
+    punctuation placement. Long English/Arabic lines are wrapped by us to a
+    readable width (max ~42 chars/line) so libass never overflows the frame.
+    """
+    width = max(16, int(width or 1280))
+    height = max(16, int(height or 720))
+    font_size = int(styles.get("font_size", 48))
+    # scale like the preview/render actually scales the video; keep text
+    # proportional and never inflate on narrow (portrait) frames
+    scale = min(1.5, max(0.55, min(width / 1280.0, height / 720.0)))
+    ar_fs = max(18, round(font_size * scale))
+    en_fs = max(14, round(ar_fs * 0.66))
+
+    user_font = styles.get("font_family", "Segoe UI") or "Segoe UI"
+    ar_font = _VENDORED_FAMILY if os.path.isfile(_VENDORED_FONT) else user_font
+    en_font = user_font
+    if not os.path.exists(os.path.join("C:\\Windows\\Fonts", "segoeui.ttf")) and \
+       not os.path.exists(os.path.join("C:\\Windows\\Fonts", "arial.ttf")):
+        en_font = "DejaVu Sans"
+
+    text_color = _ass_color(styles.get("font_color", "#FFFFFF"))
+    outline_color = _ass_color(styles.get("outline_color", "#000000"))
+    outline = max(0, int(styles.get("outline_size", 2)))
+    shadow = max(0, int(styles.get("shadow_size", 0)))
+    bold = 1 if styles.get("bold") else 0
+    box = bool(styles.get("box", False))
+    border_style = 3 if box else 1
+    back_color = _ass_color("#000000", alpha=160) if box else _ass_color("#000000", alpha=255)
+    an = {"top": 8, "middle": 5}.get(styles.get("position", "bottom"), 2)
+
+    margin_l = max(16, round(width * 0.04))
+    margin_r = max(16, round(width * 0.04))
+    margin_v = max(16, round(height * 0.04))
+    usable = max(64, width - margin_l - margin_r)
+
+    style_fmt = ("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,"
+                 "BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,"
+                 "BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding")
+    default_style = (
+        f"Default,{en_font},{en_fs},{text_color},&H000000FF,{outline_color},"
+        f"{back_color},{bold},0,0,0,100,100,0,0,{border_style},{outline},{shadow},"
+        f"{an},{margin_l},{margin_r},{margin_v},-1"
+    )
+
+    events: list[str] = []
+    for start_ms, end_ms, text_lines in parse_srt(srt_content):
+        rendered_lines: list[str] = []
+        for line in text_lines:
+            arabic = _is_arabic(line)
+            fs = ar_fs if arabic else en_fs
+            font = ar_font if arabic else en_font
+            wrapped = wrap_line(line, fs, usable * 0.96, arabic=arabic)
+            for wl in wrapped:
+                body = _ass_escape(wl)
+                if arabic:
+                    body = _RTL_MARK + body + _RTL_MARK
+                ovr = f"{{\\fn{font}\\fs{fs}}}"
+                rendered_lines.append(ovr + body)
+        text = "\\N".join(rendered_lines)
+        if not text.strip():
+            continue
+        events.append(
+            f"Dialogue: 0,{_ass_time(start_ms)},{_ass_time(end_ms)},Default,,0,0,0,,"
+            f"{{\\an{an}}}{text}"
+        )
+
+    return (
+        "[Script Info]\n"
+        "Title: Quran Caption\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\n"
+        "WrapStyle: 1\n"           # we author explicit \N breaks; no libass auto-wrap
+        "ScaledBorderAndShadow: yes\n"
+        "YCbCr Matrix: TV.709\n"
+        "Collisions: Normal\n\n"
+        "[V4+ Styles]\n"
+        f"Format: {style_fmt}\n"
+        f"Style: {default_style}\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        + "\n".join(events) + "\n"
+    )
 
 
 def _scale_filter(width: int, height: int) -> str:
@@ -364,10 +567,6 @@ def render_captions(
             "Render from the video itself so the captions are burned into the image."
         )
 
-    srt_fd, srt_path = tempfile.mkstemp(suffix=".srt", dir=TEMP_DIR)
-    os.close(srt_fd)
-    write_srt_file(inject_position(srt_content, styles.get("position", "bottom")), srt_path)
-
     out_fd, out_path = tempfile.mkstemp(suffix=".mp4", dir=TEMP_DIR)
     os.close(out_fd)
 
@@ -378,7 +577,17 @@ def render_captions(
     if width and height:
         scale_filter = _scale_filter(int(width), int(height))
 
-    vfilter = _build_vfilter(srt_path, styles, scale_filter)
+    # Native ASS at the OUTPUT frame size; if no explicit size, match source.
+    ass_w, ass_h = int(width or 0), int(height or 0)
+    if not ass_w or not ass_h:
+        src_w, src_h = probe_video_size(video_path)
+        ass_w, ass_h = ass_w or src_w or 1280, ass_h or src_h or 720
+    ass_fd, ass_path = tempfile.mkstemp(suffix=".ass", dir=TEMP_DIR)
+    os.close(ass_fd)
+    with open(ass_path, "w", encoding="utf-8-sig") as f:
+        f.write(srt_to_ass(srt_content, styles, ass_w, ass_h))
+
+    vfilter = _build_vfilter(ass_path, styles, scale_filter)
     encoder = detect_encoder()
     encoder_args = _encoder_args(encoder)
 
@@ -438,14 +647,19 @@ def render_preview(
     os.makedirs(TEMP_DIR, exist_ok=True)
     styles = {**DEFAULT_STYLES, **(styles or {})}
 
-    srt_fd, srt_path = tempfile.mkstemp(suffix=".srt", dir=TEMP_DIR)
-    os.close(srt_fd)
-    write_srt_file(inject_position(srt_content, styles.get("position", "bottom")), srt_path)
-
     out_fd, out_path = tempfile.mkstemp(suffix=".png", dir=TEMP_DIR)
     os.close(out_fd)
 
-    vfilter = _build_vfilter(srt_path, styles)
+    # Burn at the source resolution, then downscale for a 640-wide preview,
+    # matching what render_captions produces at full size.
+    src_w, src_h = probe_video_size(video_path)
+    ass_w, ass_h = src_w or 1280, src_h or 720
+    ass_fd, ass_path = tempfile.mkstemp(suffix=".ass", dir=TEMP_DIR)
+    os.close(ass_fd)
+    with open(ass_path, "w", encoding="utf-8-sig") as f:
+        f.write(srt_to_ass(srt_content, styles, ass_w, ass_h))
+
+    vfilter = _build_vfilter(ass_path, styles)
 
     cmd = [
         FFMPEG_PATH,

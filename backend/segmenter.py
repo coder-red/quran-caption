@@ -1841,20 +1841,50 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
     return [(lo + bounds[c], lo + bounds[c + 1]) for c in range(k)]
 
 
+# When cutting inside a clause, prefer a boundary that starts a fresh phrase
+# (conjunction / preposition / relativiser) and never separate a word from the
+# complement it governs ("the People" | "of the Scripture").
+_CLAUSE_INTERNAL_BREAK = set(
+    "and but or nor yet so then because when while where which who whom whose "
+    "that if unless although though since before after whenever wherever "
+    "from to in on at by for with into onto upon among between through during "
+    "without within about against over under toward towards than as".split())
+# Prepositions that continue the PRECEDING phrase; cutting just before one can
+# strand it, but cutting after it when it opens a new phrase is fine.
+_COMPLEMENT_PREPS = set(
+    "of in on at by for from with into onto upon among between through during "
+    "without within about against over under toward towards".split())
+
+
+def _word_core(w: str) -> str:
+    return (w or "").strip("[]()\"'“”‘’.,;:!?-–—").lower()
+
+
 def _split_span(en_words: list[str], a: int, b: int) -> int | None:
-    """Best internal cut of an over-long English clause, or None if too short."""
-    # A 16-word clause is still one thought ("...decree [anything] upon
-    # him.") — splitting it leaves a caption starting on "upon him.". Only
-    # longer stretches are worth cutting inside.
+    """Best internal cut of an over-long English clause, or None if too short.
+
+    A 16-word clause is still one thought ("...decree [anything] upon him.").
+    When a cut is unavoidable, prefer (1) a boundary right before a conjunction
+    / new prepositional phrase, (2) not ending on a dangling word, (3) not
+    splitting a noun from its "of"-complement, and balance length last."""
     if b - a < 16:
         return None
     best = None
     for j in range(a + 4, b - 3):
-        w = en_words[j - 1].strip("[]()\"'“”‘’.,;:!?-").lower()
-        cost = abs(j - (a + b) // 2) * 0.4
-        if w in _EN_DANGLING or w in _EN_LIGHT:
+        prev = _word_core(en_words[j - 1])
+        nxt = _word_core(en_words[j]) if j < b else ""
+        # never cut inside a bracketed gloss
+        if sum(w.count("[") - w.count("]") for w in en_words[a:j]):
+            continue
+        cost = abs(j - (a + b) // 2) * 0.25
+        if prev in _EN_DANGLING or prev in _EN_LIGHT:
             cost += 10.0
-        if w in _EN_OPENERS:
+        if nxt in _COMPLEMENT_PREPS and prev not in _EN_OPENERS:
+            # likely a complement of `prev`, not a fresh phrase
+            cost += 6.0
+        if nxt in _CLAUSE_INTERNAL_BREAK:
+            cost -= 5.0
+        elif nxt in _EN_OPENERS:
             cost -= 2.0
         if best is None or cost < best[0]:
             best = (cost, j)
