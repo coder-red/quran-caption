@@ -2033,9 +2033,62 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             i = min(range(len(spans) - 1),
                     key=lambda j: spans[j + 1][0] - spans[j][0])
             spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
+        assign = _assign_spans_to_cues(items, spans, lo, hi, last - first)
         for i, (cue, _a, _b) in enumerate(items):
-            ca, cb = spans[min(len(spans) - 1, (i * len(spans)) // k)]
+            ca, cb = spans[assign[i]]
             cue["text_en"] = " ".join(en_words[ca:cb])
+
+
+def _assign_spans_to_cues(items: list[tuple[dict, int, int]],
+                          spans: list[tuple[int, int]],
+                          lo: int, hi: int, n_ar_span: int) -> list[int]:
+    """Which English span each Arabic cue shows. Cue-count order alone misplaces
+    English when a short Arabic cue ends a clause (41:31: `...الأخرةۖ` would jump
+    to the next clause). Use the recited Arabic range `_a`,`_b` per cue: map its
+    centre to an English position, pick the containing span, and keep the result
+    monotone with every span shown at least once. `n_ar_span` = canon words in
+    this run (recitation order); `lo`,`hi` = English slice for the run."""
+    k = len(items)
+    m = len(spans)
+    if k <= 0 or m <= 0:
+        return []
+    baseline = [(i * m) // k for i in range(k)]
+    if m == 1:
+        return [0] * k
+    n_ar_span = max(1, n_ar_span)
+    width = max(1, hi - lo)
+    raw: list[int] = []
+    for i, (_cue, a, b) in enumerate(items):
+        if b <= a:
+            raw.append(baseline[i])
+            continue
+        centre_ar = (a + b) / 2.0 - items[0][1]
+        centre_en = lo + (centre_ar / n_ar_span) * width
+        idx = m - 1
+        for s, (sa, sb) in enumerate(spans):
+            if sa <= centre_en < sb:
+                idx = s
+                break
+        else:
+            idx = min(m - 1, max(0, int((centre_en - lo) / width * m)))
+        raw.append(idx)
+    # Repair to a monotone, gap-free cover of 0..m-1 (same invariants the
+    # previous (i*m)//k satisfied; concatenating cues still reproduces the
+    # translation slice in order, with short phrases held across cues).
+    # Do not let a reordered translation push a cue *past* its baseline span;
+    # Arabic reordering should not skip translation. Use evidence to hold a
+    # short Arabic cue on an earlier (already-covered) span, never advance early.
+    raw = [min(raw[i], baseline[i]) for i in range(k)]
+    raw[0] = 0
+    for i in range(1, k):
+        raw[i] = max(raw[i - 1], min(raw[i], raw[i - 1] + 1, m - 1))
+    if k >= m:
+        raw[k - 1] = m - 1
+        for i in range(k - 2, -1, -1):
+            raw[i] = min(raw[i], raw[i + 1])
+    for i in range(1, k):
+        raw[i] = max(raw[i], raw[i - 1])
+    return raw
 
 
 def _qud_breath_runs(silence_runs, words) -> list[tuple[float, float]]:
