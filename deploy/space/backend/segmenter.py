@@ -2104,6 +2104,104 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
     return spans
 
 
+def _exact_partition(en_words: list[str], lo: int, hi: int,
+                     items: list[tuple[dict, int, int]],
+                     ar_en_pos: list[int] | None, first: int,
+                     last: int, n_ar: int) -> list[tuple[int, int]] | None:
+    """Partition en_words[lo:hi] so each cue's English STOPS at the
+    translation of its last recited Arabic word.
+
+    This is the QuranCaption trim model (subtitle translation trimmed to
+    exactly the Arabic words in the subtitle): boundaries target
+    `ar_en_pos[last_word] + 1` per cue, chosen by a small DP that trades
+    exact-stop alignment (3.0/word off target) against cut quality
+    (dangling/light endings +6/+3, clause punctuation -2, inside a
+    bracketed gloss +25, one-word chunks +1.5). The DP may shift a
+    boundary 1-2 words to avoid ending on "the/of" when the Arabic stops
+    at a function word, but alignment dominates: the English never trails
+    or spoils by more than a word or two. Without gloss data the targets
+    fall back to proportional positions. Returns one (a, b) per cue, or
+    None when the slice cannot cover every cue (caller falls back to
+    held clause spans)."""
+    k = len(items)
+    n_en = len(en_words)
+    width = hi - lo
+    if k <= 0 or width < k or n_en == 0:
+        return None
+    if ar_en_pos is not None and len(ar_en_pos) == n_ar:
+        def target(b: int) -> int:
+            return min(max(ar_en_pos[b - 1] + 1, lo + 1), hi)
+    else:
+        span_ar = max(1, last - first)
+        def target(b: int) -> int:
+            return min(max(lo + round((b - first) * width / span_ar), lo + 1), hi)
+    targets = [target(b) for (_c, _a, b) in items]
+    targets[-1] = hi
+
+    # Bracket depth at every position (never cut inside "[...]" if avoidable).
+    depth = [0] * (n_en + 1)
+    for j in range(1, n_en + 1):
+        depth[j] = depth[j - 1] + en_words[j - 1].count("[") - en_words[j - 1].count("]")
+
+    def cut_cost(j: int) -> float:
+        if j >= hi:
+            return 0.0
+        w = en_words[j - 1]
+        c = -2.0 if _ends_clause(w) else 0.0
+        core = _word_core(w)
+        if core in _EN_DANGLING:
+            c += 6.0
+        elif core in _EN_LIGHT:
+            c += 3.0
+        if depth[j] != depth[lo]:
+            c += 25.0
+        return c
+
+    INF = float("inf")
+    # dp over cues; window transitions around the previous target.
+    prev_dp: dict[int, float] = {lo: 0.0}
+    parents: list[dict[int, int]] = []
+    for i in range(k):
+        t = targets[i]
+        lo_j = lo + i + 1 if i else lo + 1
+        hi_j = hi - (k - 1 - i)
+        if i == k - 1:
+            lo_j = hi_j = hi
+        cur: dict[int, float] = {}
+        par: dict[int, int] = {}
+        pt = targets[i - 1] if i else lo
+        for j in range(lo_j, hi_j + 1):
+            best = INF
+            best_p = None
+            for pj, pc in prev_dp.items():
+                if pj >= j:
+                    continue
+                if abs(pj - pt) > 8 and i:
+                    continue
+                c = pc + cut_cost(j) + (1.5 if j - pj == 1 else 0.0)
+                if i < k - 1:
+                    c += 3.0 * abs(j - t)
+                if c < best:
+                    best = c
+                    best_p = pj
+            if best_p is not None:
+                cur[j] = best
+                par[j] = best_p
+        if not cur:
+            return None
+        parents.append(par)
+        prev_dp = cur
+    if hi not in prev_dp:
+        return None
+    bounds = [hi]
+    j = hi
+    for i in range(k - 1, -1, -1):
+        j = parents[i][j]
+        bounds.append(j)
+    bounds.reverse()
+    return [(bounds[i], bounds[i + 1]) for i in range(k)]
+
+
 def _qud_cue_english(segments: list[dict], texts_ar: dict,
                      texts_en: dict) -> None:
     """Assign each cue its own slice of the ayah translation, once, at the
@@ -2111,16 +2209,21 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
     local paths so every engine shows the same English for the same cues.
 
     Each cue's canon Arabic words locate it in the ayah (a repeat restarts
-    at its own words); the run's English slice is partitioned into complete
-    phrases (`_clause_spans`) and each cue shows the phrase containing the
-    translation of its last recited word (`_assign_spans_to_cues`, gloss
-    map `_ar_to_en_pos`). Doing this at the cue level (not per phrase, then
-    again per cue) is what keeps a breath-split piece from ending the
-    translation on a bare "He"/"the" — the cut can move across the whole
-    sentence instead of within one phrase slice. Runs of cues that do NOT
-    continue in canon (a repeat) start their translation over, which is
-    what the reciter is doing. Cues it cannot place (openers at ayah 0,
-    wordless bridges) keep whatever English earlier stages gave them."""
+    at its own words). Primary model (`_exact_partition`, the QuranCaption
+    trim): the run's English is cut so every cue's English STOPS at the
+    translation of its last recited Arabic word (gloss map
+    `_ar_to_en_pos` targets, DP-tuned ±1-2 words to avoid dangling
+    endings / bracket splits) — Arabic and English stop together, neither
+    spoils ahead nor trails behind. Fallback (no gloss data or a slice
+    too short to cover every cue): held complete phrases
+    (`_clause_spans` + `_assign_spans_to_cues`). Doing this at the cue
+    level (not per phrase, then again per cue) is what keeps a breath-split
+    piece from ending the translation on a bare "He"/"the" — the cut can
+    move across the whole sentence instead of within one phrase slice.
+    Runs of cues that do NOT continue in canon (a repeat) start their
+    translation over, which is what the reciter is doing. Cues it cannot
+    place (openers at ayah 0, wordless bridges) keep whatever English
+    earlier stages gave them."""
     runs: list[tuple[tuple[int, int], list[tuple[dict, int, int]]]] = []
     key = None
     canon: list[str] = []
@@ -2157,8 +2260,10 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             continue
         first, last = items[0][1], items[-1][2]
         gl = glosses.get(f"{surah}:{ayah}")
+        ar_en_pos = None
         if gl and len(gl) == n_ar:
             lo, hi = _run_english_edges(en_words, gl, n_ar, first, last)
+            ar_en_pos = _ar_to_en_pos(gl, en_words, n_ar)
         else:
             f = min(round(first * len(en_words) / n_ar), len(en_words) - 1)
             l = max(f + 1, round(last * len(en_words) / n_ar))
@@ -2168,18 +2273,51 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             l = _en_clause_span(en_words, max(f, l - 1), l)[1]
             lo, hi = f, l
 
-        # Complete clauses, advancing about every two cues. Cues reciting
-        # inside one clause share its translation instead of each getting a
-        # chopped proportional slice ("There is no deity" / "except You;").
         k = len(items)
+        # Exact-stop partition (primary): each cue's English ends at the
+        # translation of its last recited Arabic word. Slice edges come
+        # from the gloss map (pos of first/last recited word), bounded by
+        # the phrase-expanded edges above; full-ayah runs span 0..n.
+        exact = None
+        if ar_en_pos is not None:
+            elo = 0 if first == 0 else ar_en_pos[first]
+            # The gloss map points at the first CONTENT word of the run's
+            # first word; its function words (conjunction/auxiliary/
+            # pronoun/preposition/article — "you did not spur", "it was by
+            # permission") belong to the same phrase and come first.
+            _head_funcs = {
+                "and", "but", "so", "or", "nor", "then", "not", "never",
+                "did", "do", "does", "was", "is", "are", "were", "be",
+                "been", "has", "have", "had", "will", "would", "shall",
+                "should", "can", "could", "may", "might", "must",
+                "you", "he", "she", "it", "they", "we", "i",
+                "by", "from", "to", "of", "for", "with", "in", "on", "at",
+                "upon", "into", "over", "under", "among", "between",
+                "through", "about", "against", "without", "within",
+                "during", "before", "after", "the", "a", "an"}
+            steps = 0
+            while (elo > lo and steps < 4
+                   and _word_core(en_words[elo - 1]) in _head_funcs):
+                elo -= 1
+                steps += 1
+            elo = max(lo, min(elo, hi - 1))
+            ehi = len(en_words) if last >= n_ar else min(
+                hi, max(elo + 1, ar_en_pos[last - 1] + 1))
+            exact = _exact_partition(en_words, elo, ehi, items, ar_en_pos, first, last, n_ar)
+            if exact is not None:
+                for (cue, _a, _b), (ca, cb) in zip(items, exact):
+                    cue["text_en"] = " ".join(en_words[ca:cb])
+                continue
+
+        # Fallback: complete clauses, advancing about every two cues. Cues
+        # reciting inside one clause share its translation instead of each
+        # getting a chopped proportional slice ("There is no deity" /
+        # "except You;").
         spans = _clause_spans(en_words, lo, hi, min_spans=max(2, (k + 1) // 2))
         while len(spans) > k:  # every phrase must be shown at least once
             i = min(range(len(spans) - 1),
                     key=lambda j: spans[j + 1][0] - spans[j][0])
             spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
-        ar_en_pos = None
-        if gl and len(gl) == n_ar:
-            ar_en_pos = _ar_to_en_pos(gl, en_words, n_ar)
         assign = _assign_spans_to_cues(
             items, spans, lo, hi, last - first, ar_en_pos, first,
             reaches_end=last >= n_ar)

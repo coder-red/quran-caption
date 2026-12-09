@@ -438,21 +438,27 @@ def test_english_within_a_cue_is_the_translation_of_its_arabic():
 def test_english_reordering_is_not_misplaced():
     """67:9 recites "... Allah has not sent ...", whose translation says
     "They will say, 'Yes, a warner had come to us ...'" — the first cue must
-    show the start of the sentence, not swallow a later phrase."""
+    show the start of the sentence, not swallow a later phrase. Under the
+    exact-stop model its boundary is the gloss target for قد (whose
+    translation "had" sits AFTER "a warner" in English order), so the cue
+    may include "a warner" but must not reach "come to us" (next words)."""
     qs = [_qseg(67, 9, 1, 3, t0=0.0), _qseg(67, 9, 4, 6, t0=3.0),
           _qseg(67, 9, 7, 9, t0=6.0), _qseg(67, 9, 10, 12, t0=9.0),
           _qseg(67, 9, 13, 15, t0=12.0), _qseg(67, 9, 16, 18, t0=15.0)]
     segments, _ = segments_from_qud_alignment(qs, [], [])
     first = segments[0]["text_en"]
     assert first.startswith("They will say"), first
-    assert "warner" not in first, first
+    assert "come to us" not in first, first
+    assert len(first.split()) <= 8, first
 
 
-def test_every_ayah_cue_has_english_and_none_ends_dangling():
+def test_every_ayah_cue_has_english_and_stops_at_its_last_word():
     """Whole Al-Mulk through the QUD path: every cue carries some English,
-    the cues of an ayah read as its complete translation in order, and no cue
-    is left ending on "the"/"of"/"and"."""
-    from backend.segmenter import _EN_DANGLING
+    the cues of an ayah read as its complete translation in order, and each
+    cue's English STOPS at the translation of its last recited Arabic word
+    (exact-stop partition, within 2 words of the gloss-map target)."""
+    from backend.segmenter import _ar_to_en_pos
+    from data.quran_text import load_word_glosses
 
     qs, t0 = [], 0.0
     for a in range(1, 15):
@@ -461,6 +467,7 @@ def test_every_ayah_cue_has_english_and_none_ends_dangling():
         t0 += n * 0.8 + 1.0
     segments, _ = segments_from_qud_alignment(qs, [], [])
     texts_en = load_english_texts()
+    glosses = load_word_glosses()
     for ayah in range(1, 15):
         cues = [c for c in segments if c["surah"] == 67 and c["ayah"] == ayah]
         assert cues
@@ -468,9 +475,16 @@ def test_every_ayah_cue_has_english_and_none_ends_dangling():
             assert cue["text_en"].strip(), cue
         expected = texts_en[f"67:{ayah}"].split()
         assert_complete_phrases(expected, cues)
-        for cue in cues[:-1]:
-            last = cue["text_en"].split()[-1].strip(".,;:!?\"'“”‘’()[]").lower()
-            assert last not in {"the", "a", "an", "of", "and", "or", "but"},                 cue["text_en"]
+        gl = glosses.get(f"67:{ayah}")
+        n_ar = len(load_ayah_texts()[f"67:{ayah}"].split())
+        if gl and len(gl) == n_ar:
+            pos = _ar_to_en_pos(gl, expected, n_ar)
+            en_end = ar_cum = 0
+            for cue in cues:
+                en_end += len(cue["text_en"].split())
+                ar_cum += len(cue["text_ar"].split())
+                assert abs(en_end - (pos[ar_cum - 1] + 1)) <= 2, (
+                    ayah, cue["text_ar"], cue["text_en"])
 
 
 def test_repeat_shows_the_same_english_both_times():

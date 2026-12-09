@@ -105,10 +105,10 @@ def test_provider_path_shows_complete_phrases_not_proportional_chunks():
     """The Groq/provider path used to slice English proportionally per cue
     ("It is He who expelled the", "You did not") while QUD showed complete
     phrases. Both paths now run the same final-cue assignment: every cue
-    carries English, phrases advance in order covering the whole
-    translation, and no cue stops on a bare function word."""
-    from backend.segmenter import segments_from_provider_times
-    from data.quran_text import _normalize, load_ayah_texts, load_english_texts
+    carries English, and each cue's English stops at the translation of
+    its last recited Arabic word (exact-stop partition)."""
+    from backend.segmenter import _ar_to_en_pos, segments_from_provider_times
+    from data.quran_text import _normalize, load_ayah_texts, load_english_texts, load_word_glosses
 
     key = "59:11"
     canon = load_ayah_texts()[key].split()
@@ -128,11 +128,17 @@ def test_provider_path_shows_complete_phrases_not_proportional_chunks():
     assert segs
     covered: set[int] = set()
     last = -1
-    for cue in segs[:-1]:
+    gl = load_word_glosses()[key]
+    pos = _ar_to_en_pos(gl, en_words, len(canon)) if gl and len(gl) == len(canon) else None
+    en_end = ar_cum = 0
+    for cue in segs:
         shown = cue["text_en"].split()
         assert shown, cue
-        last_w = shown[-1].strip(".,;:!?\"'“”‘’()[]").lower()
-        assert last_w not in {"the", "a", "an", "of", "and", "or", "but"}, cue["text_en"]
+        en_end += len(shown)
+        ar_cum += len(cue["text_ar"].split())
+        if pos is not None and ar_cum:
+            assert abs(en_end - (pos[ar_cum - 1] + 1)) <= 2, (
+                cue["text_ar"], cue["text_en"])
         start = next((i for i in range(last, len(en_words) - len(shown) + 1)
                       if en_words[i:i + len(shown)] == shown), None)
         assert start is not None, cue["text_en"]

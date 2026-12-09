@@ -384,9 +384,12 @@ def test_qud_cues_carry_complete_translation_phrases():
 
 
 def test_reference_clip_style_shows_complete_clauses():
-    """21:87 reference clip: 'and thought that We would not decree [anything]
-    upon him.' is one caption, not three proportional word-count fragments.
-    A clause may be held over the cues that recite it, but never chopped."""
+    """21:87 under the exact-stop model (supersedes the held-clause design):
+    English stops at the translation of each cue's last Arabic word, cues
+    partition the translation exactly (concatenation == the ayah's English,
+    in order), and no cue is empty. Measured boundaries sit within 2 words
+    of the gloss-map target for the cue's last Arabic word."""
+    from backend.segmenter import _ar_to_en_pos
     key = "21:87"
     ar = load_ayah_texts()[key].split()
     en = load_english_texts()[key]
@@ -398,16 +401,17 @@ def test_reference_clip_style_shows_complete_clauses():
                      "text_ar": " ".join(ar[a:b]), "text_en": ""})
     _qud_cue_english(cues, {key: " ".join(ar)}, {key: en})
     shown = [c["text_en"] for c in cues]
-    assert "And [mention] the man of the fish," in shown, shown
-    assert any("when he went off in anger and thought that We would not "
-               "decree [anything]" in t for t in shown), shown
-    assert all(not _ends_dangling(t) for t in shown), shown
-    # every on-screen caption is a contiguous slice of the ayah translation
+    assert all(t.strip() for t in shown), shown
     en_words = en.split()
-    for t in shown:
-        w = t.split()
-        assert any(en_words[i:i + len(w)] == w
-                   for i in range(len(en_words) - len(w) + 1)), t
+    assert " ".join(shown).split() == en_words, shown
+    assert shown[0].startswith("And [mention] the man"), shown
+    gl = load_word_glosses()[key]
+    pos = _ar_to_en_pos(gl, en_words, len(ar))
+    en_end = ar_cum = 0
+    for c in cues:
+        en_end += len(c["text_en"].split())
+        ar_cum += len(c["text_ar"].split())
+        assert abs(en_end - (pos[ar_cum - 1] + 1)) <= 2, (c["text_ar"], c["text_en"])
 
 
 if __name__ == "__main__":
