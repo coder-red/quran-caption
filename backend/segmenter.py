@@ -812,17 +812,28 @@ def apply_sync_padding(
     carry_ar: list[str] = []
     carry_en: list[str] = []
 
-    def absorb(target: dict, src: dict) -> dict:
+    def absorb_lists(target: dict, carry_ar: list[str],
+                     carry_en: list[str]) -> dict:
+        """Prepend carried (squeezed-cue) texts, deduplicated per piece.
+
+        Two squeezed cues can carry the SAME held phrase (both showed span 0
+        while reciting inside it): joining them first ("X X") defeated the
+        substring dedup and the merged cue read the phrase twice in a row
+        (measured on 41:31: "…in the Hereafter. …in the Hereafter. And you
+        will have therein…"). Skip any piece already in the target text or
+        already prepended."""
         merged = dict(target)
-        for key in ("text_ar", "text_en"):
+        for key, carried in (("text_ar", carry_ar), ("text_en", carry_en)):
             a = (merged.get(key) or "").strip()
-            b = (src.get(key) or "").strip()
-            if b and b not in a:
-                # The carried cue is EARLIER in the recitation, so its text
-                # has to read first: appending it produced the next ayah's
-                # word followed by the squeezed one (measured: 108:1/2 read
-                # "فَصَلِّ ٱلْكَوْثَرَ" where the voice says الكوثر then فصل).
-                merged[key] = (b + " " + a).strip() if a else b
+            parts: list[str] = []
+            for piece in carried:
+                p = (piece or "").strip()
+                if not p or p in a:
+                    continue
+                if any(p == q or p in q or q in p for q in parts):
+                    continue
+                parts.append(p)
+            merged[key] = " ".join(parts + ([a] if a else [])).strip()
         return merged
 
     for i, seg in enumerate(segs):
@@ -848,8 +859,7 @@ def apply_sync_padding(
             # final words still appear (nothing follows to absorb them).
             end = round(start + max(MIN_DUR, 0.12), 3)
         if carry_ar or carry_en:
-            seg = absorb(seg, {"text_ar": " ".join(carry_ar),
-                               "text_en": " ".join(carry_en)})
+            seg = absorb_lists(seg, carry_ar, carry_en)
             carry_ar, carry_en = [], []
         seg["start"] = start
         seg["end"] = end
@@ -1119,7 +1129,11 @@ def segments_from_word_times(
         # Key must stay the TAG (1,-2)/(1,-1)/(1,0) — the display ayah (1,0)
         # is shared by takbir and isti'adha and would merge their words.
         segments.extend(_phrase_split(seg, ws, silence_runs))
-    return apply_sync_padding(segments, silence_runs)
+    # Same final-cue English assignment as the provider/QUD paths (above).
+    _qud_cue_english(segments, texts_ar, texts_en)
+    # Same false-silence guard as the provider path (above).
+    breaths = _qud_breath_runs(silence_runs, word_times)
+    return apply_sync_padding(segments, breaths)
 
 
 def _cue_groups(ws: list[dict], cpos: list[int | None]) -> list[list[int]]:
@@ -1307,7 +1321,18 @@ def segments_from_provider_times(
     segments.sort(key=lambda s: s["start"])
     _close_wordless_holes(segments, raw_segs, silence_runs)
     segments = subdivide_word_cues(segments, words, silence_runs, raw_segs)
-    segments = apply_sync_padding(segments, silence_runs)
+    # English is (re)assigned once, at the final cue granularity, from each
+    # cue's recited Arabic range — the same logic the QUD path uses. The
+    # phrase/cue-level proportional chunks built above are only a fallback
+    # for cues this pass cannot place (openers, wordless bridges); without
+    # this, a Groq fallback after a QUD outage showed the old chopped-up
+    # English while QUD showed complete phrases.
+    _qud_cue_english(segments, texts_ar, texts_en)
+    # Padding must not trust a "silence" the word stamps sound through:
+    # the VAD can miss whole quiet passages (24 s measured), and push_start
+    # would then squeeze-carry every cue inside it into one lump.
+    breaths = _qud_breath_runs(silence_runs, words)
+    segments = apply_sync_padding(segments, breaths)
     for s in segments:
         s.pop("_ws", None)
     return segments
@@ -1670,7 +1695,14 @@ def _wbw_stem(token: str) -> str:
         t = t[:-2]
     for suf in ("ing", "ed", "es", "s"):
         if len(t) > 4 and t.endswith(suf):
-            return t[: -len(suf)]
+            t = t[: -len(suf)]
+            # "spurred" -> "spur" (not "spurre"), "stopped" -> "stop": a doubled
+            # final consonant is part of the suffix, not the stem. Without this
+            # the gloss form and the translation form of the same word never
+            # matched, so gloss evidence silently vanished for such verbs.
+            if len(t) > 3 and t[-1] == t[-2] and t[-1] not in "aeiou":
+                t = t[:-1]
+            break
     return t
 
 
@@ -1694,7 +1726,15 @@ def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
         return {_wbw_stem(t) for t in _wbw_norm(glosses[i])} - _WBW_STOP
 
     def _nearest(hits: list[int], target: float) -> int | None:
-        return min(hits, key=lambda j: abs(j - target)) if hits else None
+        # A hit far from the proportional position is a coincidence, not
+        # evidence: 59:23's tail matched "Sovereign" (word 7's translation)
+        # 9 words from where the run's last word (word 10) belongs, cropping
+        # the slice at word 12 and stranding the names after it. Beyond
+        # 6 words the proportional estimate is the better evidence.
+        if not hits:
+            return None
+        j = min(hits, key=lambda x: abs(x - target))
+        return j if abs(j - target) <= 6 else None
 
     head: list[int] = []
     for i in range(first, min(last, first + 3)):
@@ -1727,10 +1767,36 @@ def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
             in helper):
         f -= 1
         back += 1
-    for e in range(l, min(n, l + 4) + 1):
-        if _ends_clause(en_words[e - 1]):
-            l = e
-            break
+    # Expand a cropped edge to its phrase boundary (within 14 words). The
+    # nearest-gloss estimate lands mid-phrase whenever the gloss word order
+    # differs from the translation's ("you made expedition" -> "you did not
+    # spur for it [in an expedition]"), and a repeat run then showed
+    # "it [in an expedition] any horses..." / "of Allah and so He..." —
+    # captions starting on a stranded pronoun/preposition, missing the head
+    # of the phrase being recited (measured on 59:5/59:6 repeats). Walking
+    # back to the previous clause break (comma/dash/period) recovers the
+    # whole phrase; the cap keeps a far-off estimate from swallowing the
+    # ayah's earlier sentences. When NO clause break exists within the walk
+    # and a gloss hit exists, stop at the proportional estimate instead of
+    # sinking to the ayah's first word: in a punctuation-free sentence a
+    # tail repeat ("and fall the mountains", 19:90) would otherwise show
+    # the whole sentence. With no gloss hit the estimate IS the
+    # proportional position, and walking to the ayah start is safe (the
+    # span assignment caps the first cue to span 1).
+    s = f
+    while s > 0 and f - s < 14 and not _ends_clause(en_words[s - 1]):
+        s -= 1
+    if s > 0 and _ends_clause(en_words[s - 1]):
+        f = s
+    elif hit_f is not None:
+        f = min(f, round(prop_f))
+    else:
+        f = s
+    e = l
+    while e < n and e - l < 14 and not _ends_clause(en_words[e - 1]):
+        e += 1
+    if e >= n or _ends_clause(en_words[e - 1]):
+        l = e
     return f, l
 
 
@@ -1842,18 +1908,29 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
 
 
 # When cutting inside a clause, prefer a boundary that starts a fresh phrase
-# (conjunction / preposition / relativiser) and never separate a word from the
-# complement it governs ("the People" | "of the Scripture").
+# (a conjunction opening a coordinated phrase) and never separate a word from
+# the complement it governs ("the People" | "of the Scripture", "the ones" |
+# "who disbelieved" — measured live: a cut before the relative pronoun left
+# "It is He who expelled the ones" on screen while the reciter was already
+# two words past it).
 _CLAUSE_INTERNAL_BREAK = set(
-    "and but or nor yet so then because when while where which who whom whose "
-    "that if unless although though since before after whenever wherever "
+    "and but or nor yet so then because if unless although though since "
+    "whenever before after whenever wherever "
     "from to in on at by for with into onto upon among between through during "
     "without within about against over under toward towards than as".split())
+# Relative pronouns attach to the noun before them: cutting just before one
+# strands its antecedent in the previous caption.
+_RELATIVE_PRONOUNS = set("who whom whose which that when where".split())
+# Object pronouns belong to the verb/preposition before them ("spur for" |
+# "it"); a caption must not START on one mid-clause.
+_OBJECT_PRONOUNS = set("him her them it us me".split())
 # Prepositions that continue the PRECEDING phrase; cutting just before one can
-# strand it, but cutting after it when it opens a new phrase is fine.
+# strand it ("emigrated | to them" tied with the good "given | but" cut until
+# "to" was included here), but cutting after it when it opens a new phrase
+# is fine.
 _COMPLEMENT_PREPS = set(
-    "of in on at by for from with into onto upon among between through during "
-    "without within about against over under toward towards".split())
+    "of to in on at by for from with into onto upon among between through "
+    "during without within about against over under toward towards".split())
 
 
 def _word_core(w: str) -> str:
@@ -1867,7 +1944,10 @@ def _split_span(en_words: list[str], a: int, b: int) -> int | None:
     When a cut is unavoidable, prefer (1) a boundary right before a conjunction
     / new prepositional phrase, (2) not ending on a dangling word, (3) not
     splitting a noun from its "of"-complement, and balance length last."""
-    if b - a < 16:
+    # 18, not 16: a 17-word sentence split for span-count reasons produced
+    # "Then if we only had a return [to the world]" | "and could be of the
+    # believers..." (26:102 vs the reference's one clean sentence).
+    if b - a < 18:
         return None
     best = None
     for j in range(a + 4, b - 3):
@@ -1879,9 +1959,19 @@ def _split_span(en_words: list[str], a: int, b: int) -> int | None:
         cost = abs(j - (a + b) // 2) * 0.25
         if prev in _EN_DANGLING or prev in _EN_LIGHT:
             cost += 10.0
-        if nxt in _COMPLEMENT_PREPS and prev not in _EN_OPENERS:
-            # likely a complement of `prev`, not a fresh phrase
-            cost += 6.0
+        prev_breaks = _ends_clause(en_words[j - 1])
+        if prev_breaks:
+            cost -= 4.0   # a comma/semicolon inside a long clause is a real boundary
+        if nxt in _RELATIVE_PRONOUNS and not prev_breaks:
+            cost += 10.0  # "the ones | who disbelieved" strands the antecedent
+        if nxt in _OBJECT_PRONOUNS and not prev_breaks:
+            cost += 8.0   # "spur for | it [in an expedition]..."
+        if nxt == "of" and not prev_breaks:
+            cost += 10.0  # "the People | of the Scripture"
+        elif nxt in _COMPLEMENT_PREPS and not prev_breaks:
+            # often a complement of `prev`, sometimes a fresh phrase; the
+            # internal-break bonus below keeps it available as a last resort
+            cost += 3.0
         if nxt in _CLAUSE_INTERNAL_BREAK:
             cost -= 5.0
         elif nxt in _EN_OPENERS:
@@ -1910,25 +2000,68 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
             bounds.append(j)
     bounds.append(hi)
 
-    # A tail like "upon him." or "Indeed," is not a caption on its own. Fold
-    # it into the clause it completes (backwards) when that clause is still a
-    # readable length — "decree [anything] upon him." is one thought. Only a
-    # short OPENING fragment needs to be merged forwards.
-    merged: list[int] = [bounds[0]]
-    for b in bounds[1:-1]:
-        clause_len = b - merged[-1]
-        tail_len = bounds[-1] - b
-        # short tail after `b` ("the Wise.", "upon him.") -> fold it backward
-        if tail_len < 4:
+    # Sahih International punctuates mid-thought: a quoted sentence carries a
+    # comma every few words ("...we will not obey, in regard to you, anyone -
+    # ever; and if you are fought, we will surely aid you."). Treating every
+    # comma as a caption gave fragments like "in regard to you," alone on
+    # screen (59:11, measured live). Instead, clause fragments ACCUMULATE
+    # forward until the phrase is readable (>= 6 words) or reaches a strong
+    # break (. ; : ? !) of at least 4 words. A final tail under 4 words
+    # ("the Wise.", "upon him.") folds BACKWARD into the phrase it completes.
+    def _strong_end(word: str) -> bool:
+        w = (word or "").rstrip("\"'”’)]")
+        return bool(w) and w[-1] in ".;:!?"
+
+    # A comma after a pure continuation adverb ("...opposes Allah - then
+    # indeed, Allah is severe...") is not a phrase end either.
+    continues = {"indeed", "also", "moreover", "however", "therefore",
+                 "thus", "hence"}
+    # An indefinite/object pronoun opening the next fragment belongs to a
+    # verb earlier in the sentence ("...we will not obey, in regard to you,
+    # anyone - ever;..."): emitting at that comma strands it ("anyone -
+    # ever; and if you are fought," on screen alone). Accumulate past it.
+    stranded_openers = {
+        "anyone", "someone", "everyone", "nobody", "somebody", "everybody",
+        "anybody", "something", "anything", "nothing", "everything",
+        "him", "her", "them", "us", "me"}
+    spans: list[tuple[int, int]] = []
+    start = lo
+    for bi, b in enumerate(bounds[1:], start=1):
+        length = b - start
+        last_core = _word_core(en_words[b - 1])
+        next_core = _word_core(en_words[b]) if b < hi else ""
+        # A dash after a 1-3 word fragment is inside the phrase ("anyone -
+        # ever;"), not Sahih's clause-separating dash ("...towns - it is
+        # for Allah..."): never emit a span ending there (except at the
+        # slice end, where the tail-fold below owns the fragment).
+        dash_fragment = (b < hi
+                         and set(en_words[b - 1]) <= {"-", "\u2013", "\u2014"}
+                         and b - bounds[bi - 1] < 4)
+        if dash_fragment:
             continue
-        # short clause before `b` -> fold it backward if still readable
-        if clause_len < 4:
-            prev_start = merged[-2] if len(merged) > 1 else merged[0]
-            if b - prev_start <= 18 or len(merged) == 1:
-                continue
-        merged.append(b)
-    merged.append(bounds[-1])
-    spans = [(merged[i], merged[i + 1]) for i in range(len(merged) - 1)]
+        # A fresh noun phrase (article / capitalised word) after a comma is
+        # a phrase worth showing on its own even at 4-5 words: "They will
+        # say, \"Yes,\" | a warner had come to us" — accumulating to 6 words
+        # swallowed the warner phrase into the first cue (67:9). A pronoun
+        # subject after a subordinate clause ("If you are expelled, | we
+        # will surely leave...") is NOT: that comma is mid-sentence.
+        fresh_np = b < hi and (next_core in {"a", "an", "the"}
+                               or (en_words[b][:1].isupper()
+                                   and not _strong_end(en_words[b - 1])))
+        if b == hi or (length >= 6 and last_core not in continues
+                       and next_core not in stranded_openers) or (
+                _strong_end(en_words[b - 1]) and length >= 4) or (
+                length >= 4 and fresh_np and last_core not in continues
+                and next_core not in stranded_openers):
+            spans.append((start, b))
+            start = b
+    # Fold a short FINAL tail back only when the slice reaches the ayah's
+    # end: in a cropped run slice (a repeat, a mid-ayah clip) the last
+    # fragment belongs to the NEXT run, and folding it here collapsed the
+    # whole slice into one span that never advanced (59:23 run 1).
+    if (len(spans) > 1 and spans[-1][1] - spans[-1][0] < 4
+            and hi >= len(en_words)):
+        spans[-2:] = [(spans[-2][0], spans[-1][1])]
 
     # Split the longest span until there are enough phrases to advance every
     # ~2 cues. Never cut near a function word or inside a bracketed gloss.
@@ -1942,8 +2075,13 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
         spans.sort()
 
     # A cut can still land on a pronoun/helper ("... Indeed, I"). Shift that
-    # boundary back so neither caption ends on a half phrase.
-    for _ in range(len(spans)):
+    # boundary back so neither caption ends on a half phrase — but only when
+    # the word before it is a real ending. Shifting back through a run of
+    # weak words ("...best of what they did" -> did -> they -> what -> of)
+    # walks the boundary INTO the clause and strands the caption on "of"
+    # (measured on 24:38); there, merge the spans instead — the clause
+    # simply does not split cleanly at that point.
+    for _ in range(len(spans) * 2):
         fixed = False
         for i in range(len(spans) - 1):
             a, b = spans[i]
@@ -1951,7 +2089,10 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
                 continue  # a sentence/clause break is a complete ending
             word = en_words[b - 1].strip("[]()\"'“”‘’.,;:!?-").lower()
             if word in _EN_DANGLING or word in _EN_LIGHT:
-                if b - a > 4:
+                prev_word = (en_words[b - 2].strip("[]()\"'“”‘’.,;:!?-").lower()
+                             if b - a > 1 else "")
+                if b - a > 4 and prev_word not in _EN_DANGLING \
+                        and prev_word not in _EN_LIGHT:
                     spans[i] = (a, b - 1)
                     spans[i + 1] = (b - 1, spans[i + 1][1])
                 else:
@@ -1966,17 +2107,20 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
 def _qud_cue_english(segments: list[dict], texts_ar: dict,
                      texts_en: dict) -> None:
     """Assign each cue its own slice of the ayah translation, once, at the
-    final cue granularity.
+    final cue granularity. Shared by the QUD, provider (Groq/Gemini) and
+    local paths so every engine shows the same English for the same cues.
 
-    QUD knows exactly which canon words each cue recites, so the cues of an
-    ayah are located in canon (a repeat restarts at its own words) and the
-    ayah's English is split across them with `_en_chunks`: contiguous, in
-    order, complete, and cut at natural boundaries. Doing this at the cue
-    level (not per phrase, then again per cue) is what keeps a breath-split
-    piece from ending the translation on a bare "He"/"the" — the cut can move
-    across the whole sentence instead of within one phrase slice. Runs of
-    cues that do NOT continue in canon (a repeat) start their translation
-    over, which is what the reciter is doing."""
+    Each cue's canon Arabic words locate it in the ayah (a repeat restarts
+    at its own words); the run's English slice is partitioned into complete
+    phrases (`_clause_spans`) and each cue shows the phrase containing the
+    translation of its last recited word (`_assign_spans_to_cues`, gloss
+    map `_ar_to_en_pos`). Doing this at the cue level (not per phrase, then
+    again per cue) is what keeps a breath-split piece from ending the
+    translation on a bare "He"/"the" — the cut can move across the whole
+    sentence instead of within one phrase slice. Runs of cues that do NOT
+    continue in canon (a repeat) start their translation over, which is
+    what the reciter is doing. Cues it cannot place (openers at ayah 0,
+    wordless bridges) keep whatever English earlier stages gave them."""
     runs: list[tuple[tuple[int, int], list[tuple[dict, int, int]]]] = []
     key = None
     canon: list[str] = []
@@ -2037,7 +2181,8 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
         if gl and len(gl) == n_ar:
             ar_en_pos = _ar_to_en_pos(gl, en_words, n_ar)
         assign = _assign_spans_to_cues(
-            items, spans, lo, hi, last - first, ar_en_pos, first)
+            items, spans, lo, hi, last - first, ar_en_pos, first,
+            reaches_end=last >= n_ar)
         for i, (cue, _a, _b) in enumerate(items):
             ca, cb = spans[assign[i]]
             cue["text_en"] = " ".join(en_words[ca:cb])
@@ -2101,13 +2246,15 @@ def _assign_spans_to_cues(items: list[tuple[dict, int, int]],
                           spans: list[tuple[int, int]],
                           lo: int, hi: int, n_ar_span: int,
                           ar_en_pos: list[int] | None = None,
-                          first: int = 0) -> list[int]:
+                          first: int = 0,
+                          reaches_end: bool = True) -> list[int]:
     """Which English span each Arabic cue shows. Cue-count order alone misplaces
     English when a short Arabic cue ends a clause (41:31: `...الأخرةۖ` would jump
-    to the next clause). Use the recited Arabic range `_a`,`_b` per cue: map its
-    centre to an English position, pick the containing span, and keep the result
-    monotone with every span shown at least once. `n_ar_span` = canon words in
-    this run (recitation order); `lo`,`hi` = English slice for the run."""
+    to the next clause). Use the recited Arabic range `_a`,`_b` per cue: anchor
+    on the gloss-mapped position of its last word, pick the containing span,
+    and keep the result monotone with every span shown at least once.
+    `n_ar_span` = canon words in this run (recitation order); `lo`,`hi` =
+    English slice for the run."""
     k = len(items)
     m = len(spans)
     if k <= 0 or m <= 0:
@@ -2122,42 +2269,82 @@ def _assign_spans_to_cues(items: list[tuple[dict, int, int]],
         if b <= a:
             raw.append(baseline[i])
             continue
-        centre_ar = (a + b) / 2.0 - items[0][1]
-        centre_en = lo + (centre_ar / n_ar_span) * width
+        # Anchor on the cue's LAST recited word, not its centre. The centre
+        # lagged the voice by a full phrase whenever a clause boundary fell
+        # inside the cue (measured on 59:23/59:24: the screen still showed
+        # "the Sovereign," while the reciter finished the names, and the
+        # next phrase appeared a cue late). By the end of the cue the
+        # translation of its last word has been on screen — the English
+        # never trails the Arabic it describes.
         if (ar_en_pos is not None and 0 <= a < len(ar_en_pos)
-                and 0 < b <= len(ar_en_pos) and b > a):
-            left = ar_en_pos[a]
-            right = ar_en_pos[b - 1] + 1
-            centre_en = (left + right) / 2.0
+                and 0 < b <= len(ar_en_pos)):
+            anchor = float(min(max(ar_en_pos[b - 1], lo), hi - 1))
+        else:
+            centre_ar = (a + b) / 2.0 - items[0][1]
+            anchor = lo + (centre_ar / n_ar_span) * width
         idx = m - 1
         for s, (sa, sb) in enumerate(spans):
-            if sa <= centre_en < sb:
+            if sa <= anchor < sb:
                 idx = s
                 break
         else:
-            idx = min(m - 1, max(0, int((centre_en - lo) / width * m)))
+            idx = min(m - 1, max(0, int((anchor - lo) / width * m)))
         raw.append(idx)
     # Repair to a monotone, gap-free cover of 0..m-1 (same invariants the
     # previous (i*m)//k satisfied; concatenating cues still reproduces the
     # translation slice in order, with short phrases held across cues).
-    # Do not let a reordered translation push a cue *past* its baseline span;
-    # Arabic reordering should not skip translation. Use evidence to hold a
-    # short Arabic cue on an earlier (already-covered) span, never advance early.
-    raw = [min(raw[i], baseline[i]) for i in range(k)]
-    raw[0] = 0
+    # The evidence is trusted in BOTH directions: the old baseline cap
+    # (`min(raw, baseline)`) only ever held English back, so a run whose
+    # first clause was recited in few cues lagged a whole clause behind the
+    # voice. Monotonicity + the +1-per-cue step + the final-span repair
+    # below still guarantee no span is skipped. The first cue may start one
+    # span in (a slice whose head expanded past the run's first phrase);
+    # more than that means the anchor evidence is not to be trusted here.
+    # A run reciting the ayah from its first word always opens on span 0:
+    # gloss-map noise at the head ("the One Who" -> EN word 10 on 59:23)
+    # must not skip the ayah's opening phrase. Exceptions for long grouped
+    # cues (a repeat lump covering >6 canon words, or >4 whose anchor
+    # evidence lands two spans in): forcing span 0 there shows the ayah's
+    # first phrase over a whole repeated passage while the voice is
+    # already a clause ahead (measured: 2:62 groq lump, 21:87 repeat cue,
+    # 22:31 repeat cue whose evidence lands on span 2 — capping it at
+    # span 1 still lagged the voice by a clause).
+    if first == 0:
+        if items[0][2] > 6:
+            pass  # long first cue: the anchor evidence stands
+        elif items[0][2] > 4 and raw[0] >= 2:
+            raw[0] = 1
+        else:
+            raw[0] = 0
+    else:
+        raw[0] = min(raw[0], 1)
     for i in range(1, k):
         raw[i] = max(raw[i - 1], min(raw[i], raw[i - 1] + 1, m - 1))
-    if k >= m:
+    # Force the final span only when the run actually recites to the ayah's
+    # end. A partial run whose slice was expanded to the ayah end (19:90
+    # run 1: words 0-5 of 9, slice walked to word 16) must NOT jump to the
+    # last span on its final cue — that showed "and the mountains collapse"
+    # while the reciter was still on "and the earth splits open".
+    if k >= m and reaches_end:
         raw[k - 1] = m - 1
-        for i in range(k - 2, -1, -1):
-            raw[i] = min(raw[i], raw[i + 1])
-    for i in range(1, k):
-        raw[i] = max(raw[i], raw[i - 1])
+    # Backward clamp: each cue must sit within [next-1, next]. The previous
+    # repair (backward min, then forward max) re-broke the step limit and
+    # SKIPPED a span whenever the evidence jumped two spans at the last cue
+    # (59:8: "[there is also a share]." was never shown). Clamping from the
+    # end raises earlier cues into a staircase instead of skipping.
+    for i in range(k - 2, -1, -1):
+        raw[i] = min(max(raw[i], raw[i + 1] - 1), raw[i + 1])
     return raw
 
 
 def _qud_breath_runs(silence_runs, words) -> list[tuple[float, float]]:
-    """Silence runs that are real breaths on the QUD path.
+    """Silence runs that are real breaths (word-timestamp evidence wins).
+
+    Used by every path's final padding: the VAD can miss whole passages of
+    quiet/fast recitation (measured: 24.3 s of detected "silence" over
+    recited words on the Alkhalaf Muddaththir clip — padding then pushed
+    every cue start to the far edge of the gap and squeeze-carried seven
+    ayahs into one cue). Provider/local paths pass their ASR word stamps.
 
     QUD's word times are phoneme-accurate, so a VAD dip while one of its words
     is already sounding is NOT a breath — the reciter is holding a vowel or
@@ -2185,6 +2372,32 @@ def _qud_breath_runs(silence_runs, words) -> list[tuple[float, float]]:
                (we >= e - 0.05 or
                 min(we, e) - max(ws, s) >= 0.5 * length)
                for ws, we in spans):
+            continue
+        # Union coverage: several QUD words sounding through most of the dip
+        # also prove voicing, even when none of them starts before it. The
+        # VAD can miss quiet onsets entirely (measured on the
+        # qurancaptions.com demo clip: a "silence" 2.9-4.35 s spans the
+        # recited words علّم (3.3-4.1) and القرآن (4.1-6.3) — treating it as
+        # a breath pushed the 55:2 cue's start mid-word and squeezed the
+        # whole 55:4 cue out of existence, absorbing it into 55:5). A real
+        # breath has near-zero word coverage: at most an over-long stamp
+        # clipping its onset.
+        covered = 0.0
+        cur_s = cur_e = None
+        for ws, we in sorted(spans):
+            lo_i, hi_i = max(ws, s), min(we, e)
+            if hi_i <= lo_i:
+                continue
+            if cur_s is None:
+                cur_s, cur_e = lo_i, hi_i
+            elif lo_i <= cur_e:
+                cur_e = max(cur_e, hi_i)
+            else:
+                covered += cur_e - cur_s
+                cur_s, cur_e = lo_i, hi_i
+        if cur_s is not None:
+            covered += cur_e - cur_s
+        if covered > 0.6 * length + 0.02:
             continue
         out.append((s, e))
     return out

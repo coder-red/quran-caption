@@ -216,8 +216,8 @@ VIDEO_DRIVE = textwrap.dedent("""
         var rawCalls = uploads.filter(function (c) { return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
         assert(aidCalls.length >= 1, 'the soundtrack was streamed to the engine');
         assert(rawCalls.length >= 1, 'the raw video was streamed to the engine');
-        assert(__fetchCalls.indexOf(rawCalls[0]) < __fetchCalls.indexOf(aidCalls[aidCalls.length - 1]),
-               'the picture upload starts before the soundtrack finishes');
+        assert(__fetchCalls.indexOf(aidCalls[aidCalls.length - 1]) < __fetchCalls.indexOf(rawCalls[0]),
+               'the soundtrack finishes before the picture upload starts (serialized streams)');
         assert(window.__qcapSource && window.__qcapSource.name === 'recitation.mp4',
                'the picked file stays in memory for the Blob preview');
         console.log(JSON.stringify({ ok: true, align: doc.media_id, raw: doc.video_media_id,

@@ -6,14 +6,16 @@
  *
  * Now the picked file goes straight to the caption engine over the same
  * origin (/engine/media/..., a small reverse proxy forwards only those
- * routes), sliced into 8MB pieces addressed by absolute offset. Streamlit
+ * routes), sliced into 16MB pieces addressed by absolute offset. Streamlit
  * only ever receives a tiny .qcap carrier (JSON) describing the file, so
  * neither process ever holds the clip in memory and the upload is limited
  * only by the user's connection.
  *
- * The picture upload runs immediately, alongside extraction of a small Opus
- * soundtrack (opus_proxy.js) that lets captions start before the picture
- * lands. If extraction fails, the engine aligns on the raw upload instead.
+ * A small Opus soundtrack (opus_proxy.js) is extracted and uploaded FIRST
+ * (one network stream at a time — overlapping streams measured far slower
+ * through the embedded proxy), so captions can start before the picture
+ * lands; the raw picture upload follows in the background. If extraction
+ * fails, the engine aligns on the raw upload instead.
  *
  * Fallback: if the /engine route answers 404/fails (plain local dev without
  * the proxy), the picked file goes through Streamlit's uploader exactly as
@@ -30,7 +32,7 @@
   // Decoding holds the whole clip as PCM; 40 minutes stereo at 16 kHz is
   // ~300 MB, past which mobile browsers start to die.
   var MAX_PROXY_SECONDS = 2400;
-  var CHUNK_BYTES = 8 * 1024 * 1024;
+  var CHUNK_BYTES = 16 * 1024 * 1024;
   // A free host can restart the engine child mid-transfer (OOM / deploy). The
   // embedded proxy then answers 502/503 while it comes back, and the engine's
   // partial file is gone — the uploader must retry the slice long enough for
@@ -278,17 +280,23 @@
       var rawStarted = false;
       var carrierHanded = false;
 
-      // The picture upload starts NOW, in parallel with the soundtrack
-      // extraction below. Waiting for extraction first added 38 s of dead
-      // time on an 81 MB clip (measured live) and grows with file size —
-      // the transfer itself was only ~1 MB/s after that. The two uploads
-      // share the uplink, but overlapping them removes the dead time.
+      // ONE network stream at a time. Overlapping the soundtrack and raw
+      // uploads (the Nov-2025 layout) measured 5-10x SLOWER live: the two
+      // slice streams contend on the uplink and serialize through the
+      // embedded proxy, and the soundtrack — the small file Generate waits
+      // on — crawls behind the 40MB picture (144 s for a 2.5MB slice,
+      // measured 2026-12-09). Serialized, the same bytes move at full
+      // uplink speed and captions unlock as early as possible; the raw
+      // picture transfer then runs in the background while styles are
+      // edited, exactly as before. (Extraction still overlaps the ping
+      // and the user's reading time, just not another upload.)
+      var rawPromise = null;
       function startRaw() {
-        if (rawStarted) { return; }
+        if (rawStarted) { return rawPromise; }
         rawStarted = true;
-        streamToEngine(f, rawId, rawExt, function (o, t) {
+        rawPromise = streamToEngine(f, rawId, rawExt, function (o, t) {
           if (seq !== pickSeq) { return; }
-          if (carrierHanded && o >= t) {
+          if (o >= t) {
             note('Video ready');
             return;
           }
@@ -300,8 +308,8 @@
             note('Upload failed — pick again', true);
           }
         });
+        return rawPromise;
       }
-      startRaw();
 
       function deliverCarrier(alignId) {
         if (seq !== pickSeq || carrierHanded) { return; }
@@ -319,6 +327,7 @@
         && window.QcapProxy;
 
       if (!extractable) {
+        startRaw();
         deliverCarrier(rawId);
         return;
       }
@@ -340,9 +349,11 @@
         if (seq !== pickSeq) { return; }
         note('Audio ready');
         deliverCarrier(aid);
+        startRaw();
       }).catch(function () {
         if (seq !== pickSeq) { return; }
         note('Using the file', true);
+        startRaw();
         deliverCarrier(rawId);
       });
     });

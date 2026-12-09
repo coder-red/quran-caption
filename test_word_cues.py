@@ -112,6 +112,28 @@ def test_provider_path_emits_word_cues():
         assert b["start"] - a["end"] >= MIN_GAP - 1e-6
 
 
+def test_provider_path_ignores_a_false_vad_silence_covering_recited_words():
+    """The VAD can miss a whole quiet passage (measured: 24.3 s of detected
+    silence over recited words, Alkhalaf Muddaththir). Feeding that raw
+    silence to padding pushed every cue start to the far edge of the gap
+    and squeeze-carried seven ayahs into one cue with a 24 s blank. Word
+    stamps sounding through a dip disqualify it as a breath."""
+    key = "112:1"
+    canon = load_ayah_texts()[key].split()
+    words = [{"text": _normalize(w), "start": round(i * 0.8, 3),
+              "end": round(i * 0.8 + 0.76, 3)} for i, w in enumerate(canon)]
+
+    class M:
+        chain = [(i, 112, 1) for i in range(4)]
+        surah = 112
+
+    segs = segments_from_provider_times(
+        [M()], words, silence_runs=[(0.0, 4.0)], raw_segs=[(0.0, 3.2)])
+    assert len(segs) >= 2, segs
+    assert segs[0]["start"] < 1.0, segs
+    assert " ".join(s["text_ar"] for s in segs).split() == load_ayah_texts()[key].split(), segs
+
+
 def test_a_stretched_phrase_end_does_not_pull_in_the_next_ayahs_word():
     """A verse-final madd hold can stretch a phrase end past the next ayah's
     first word. Word membership by time window would then cut a cue around
@@ -269,6 +291,25 @@ def test_provider_path_word_cues_the_reciter_opener():
     for cue in segs:
         if cue["start"] < opener_end and cue["end"] > opener_start:
             assert set(cue["text_ar"].split()) <= set(bi), cue
+
+
+def test_two_squeezed_cues_carrying_the_same_phrase_do_not_duplicate_it():
+    """Two squeezed cues can carry the SAME held English span (both showed
+    span 0 while reciting inside it). Joined first ("X X") they defeated the
+    substring dedup and the merged cue read the phrase twice (measured on
+    41:31: "…in the Hereafter. …in the Hereafter. And you will have…")."""
+    a = {"surah": 41, "ayah": 31, "start": 5.0, "end": 5.05,
+         "text_ar": "نحن", "text_en": "We were your allies in the Hereafter."}
+    b = {"surah": 41, "ayah": 31, "start": 5.0, "end": 5.06,
+         "text_ar": "أولياؤكم", "text_en": "We were your allies in the Hereafter."}
+    c = {"surah": 41, "ayah": 31, "start": 5.0, "end": 6.5,
+         "text_ar": "ولكم فيها", "text_en": "And you will have therein whatever you desire,"}
+    out = apply_sync_padding([a, b, c], silence_runs=[])
+    assert len(out) == 1, out
+    assert out[0]["text_en"] == (
+        "We were your allies in the Hereafter. "
+        "And you will have therein whatever you desire,"), out[0]["text_en"]
+    assert out[0]["text_ar"].split()[0] == "نحن", out[0]["text_ar"]
 
 
 def test_a_squeezed_cue_keeps_recitation_order_when_carried_forward():

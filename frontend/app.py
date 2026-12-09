@@ -252,15 +252,6 @@ html, body, [data-testid="stAppViewContainer"] { background: var(--bg); }
 
 /* ---------- Hero ---------- */
 .hero { text-align: center; padding: 1.6rem 0 1.1rem; }
-.hero .eyebrow {
-  font-size: 0.68rem;
-  font-weight: 700;
-  letter-spacing: 0.24em;
-  text-transform: uppercase;
-  color: var(--gold);
-  opacity: 0.85;
-  margin-bottom: 0.5rem;
-}
 .hero .title {
   font-size: 2.9rem;
   font-weight: 800;
@@ -270,12 +261,6 @@ html, body, [data-testid="stAppViewContainer"] { background: var(--bg); }
   -webkit-background-clip: text;
   -webkit-text-fill-color: transparent;
   background-clip: text;
-}
-.hero .lede {
-  color: var(--text-dim);
-  font-size: 1rem;
-  margin: 0.55rem auto 0;
-  max-width: 34rem;
 }
 
 /* ---------- Cards (st.container(key="card_*")) ---------- */
@@ -299,22 +284,6 @@ div[data-testid="stVerticalBlock"]:is([class*="st-key-card_"]) {
 }
 .sec .txt { min-width: 0; }
 .sec .txt .h { font-size: 1.06rem; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; }
-.sec .txt .sub { color: var(--text-dim); font-size: 0.82rem; margin-top: 0.12rem; line-height: 1.35; }
-.sec .tag {
-  margin-left: auto; flex: none;
-  font-size: 0.64rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase;
-  color: var(--text-dim);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 0.2rem 0.6rem;
-  white-space: nowrap;
-}
-
-.subhead {
-  font-size: 0.68rem; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase;
-  color: var(--text-dim);
-  margin: 1.1rem 0 0.45rem;
-}
 
 /* ---------- Detection summary ---------- */
 .det-head {
@@ -489,14 +458,12 @@ div[data-testid="stHorizontalBlock"] > div[data-testid="column"] { min-width: 24
   .block-container { padding: 0.8rem 0.8rem 3rem; }
   .hero { padding: 0.9rem 0 0.6rem; }
   .hero .title { font-size: 2.15rem; }
-  .hero .lede { font-size: 0.9rem; }
   div[data-testid="stVerticalBlock"]:is([class*="st-key-card_"]) {
     padding: 0.95rem 0.9rem 0.95rem;
     border-radius: 15px;
   }
   .sec { gap: 0.55rem; }
   .sec .txt .h { font-size: 1rem; }
-  .sec .tag { display: none; }
   .stats { gap: 0.4rem; }
   .stat { padding: 0.5rem 0.25rem; }
   .stat .v { font-size: 1.02rem; }
@@ -1218,13 +1185,10 @@ def generate_button_html(pct: int, label: str, done: bool = False) -> str:
     )
 
 
-def section_header(num: str, title: str, sub: str = "", tag: str = "") -> None:
-    tag_html = f'<span class="tag">{tag}</span>' if tag else ""
-    sub_html = f'<div class="sub">{sub}</div>' if sub else ""
+def section_header(num: str, title: str) -> None:
     st.markdown(
         f'<div class="sec"><span class="n">{num}</span>'
-        f'<div class="txt"><div class="h">{title}</div>{sub_html}</div>'
-        f'{tag_html}</div>',
+        f'<div class="txt"><div class="h">{title}</div></div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1358,13 +1322,8 @@ if ss["align_result"] is None:
 
         has_file = ss["file_bytes"] is not None or ss.get("media_uploaded")
         if has_file:
-            if ss["file_bytes"] is not None:
-                _type = (ss.get("file_meta") or {}).get("type") or ""
-                if _type.startswith("video/"):
-                    st.video(ss["file_bytes"])
-                elif not source_is_video():
-                    st.audio(ss["file_bytes"])
-
+            # No pre-caption media preview: the caption player below is the
+            # preview, and holding bytes here only costs memory.
             # One click is enough: the Generate button turns into its own
             # progress bar and waits for the upload to land before aligning.
             generate = False
@@ -1566,7 +1525,6 @@ if ss["align_result"] is not None and ss["segments"]:
         # Subtitles are burned into the MP4; no separate SRT/VTT downloads.
         srt_content = srt_from_segments(ss["segments"], ss["lang"])
 
-        st.markdown('<div class="subhead">Output</div>', unsafe_allow_html=True)
         _choices = list(RESOLUTIONS.keys())
         if _LOW_CPU:
             _choices = [k for k in _choices if (RESOLUTIONS[k][1] or 0) <= 720]
@@ -1808,7 +1766,6 @@ if ss["align_result"] is not None and ss["segments"]:
         )
 
     # ---------------------------------------------------------------- Start over
-    st.write("")
     with st.container(horizontal=True, horizontal_alignment="center"):
         if st.button(
             "Start over",

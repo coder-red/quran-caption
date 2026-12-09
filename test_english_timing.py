@@ -49,3 +49,15 @@ def test_assign_spans_monotone_and_covers():
     out = _assign_spans_to_cues(items, spans, 0, 22, 14)
     assert out[0] == 0 and out[-1] == len(spans) - 1
     assert all(out[i] <= out[i + 1] for i in range(len(out) - 1))
+
+
+def test_assign_spans_never_skips_a_span_when_evidence_jumps():
+    """59:8 shape: the gloss anchor sits in span 1 for five cues then jumps
+    straight to span 3. The repair must build a staircase (…, 1, 2, 3), not
+    skip span 2 — "[there is also a share]." was never shown live."""
+    spans = [(0, 13), (13, 26), (26, 31), (31, 35)]
+    items = [({}, a, a + 3) for a in range(0, 18, 3)]
+    pos = [2, 3, 4, 6, 7, 11, 12, 13, 14, 15, 16, 17, 20, 22, 25, 31, 32, 34]
+    out = _assign_spans_to_cues(items, spans, 0, 35, 18, pos, 0)
+    assert set(out) == {0, 1, 2, 3}, out
+    assert all(out[i] <= out[i + 1] <= out[i] + 1 for i in range(len(out) - 1)), out

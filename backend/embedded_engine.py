@@ -23,6 +23,7 @@ import os
 import re
 
 import requests
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -33,7 +34,12 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 async def _ping(request: Request) -> Response:
     try:
-        r = requests.get(f"{ENGINE_URL}/media/ping", timeout=3)
+        # Sync requests calls run in a threadpool: a blocking call (up to a
+        # 3 s ping timeout, or a whole 16MB slice POST) otherwise freezes
+        # this process's event loop — every other upload/read stalls behind
+        # it and concurrent slices crawl (measured live 2026-12-09: 144 s
+        # for one 2.5MB slice through the blocking proxy).
+        r = await run_in_threadpool(requests.get, f"{ENGINE_URL}/media/ping", timeout=3)
         return Response(content=r.content, status_code=r.status_code,
                         media_type=r.headers.get("content-type", "application/json"))
     except Exception:
@@ -47,11 +53,12 @@ async def _upload(request: Request) -> Response:
     offset = request.query_params.get("offset", "0")
     total = request.query_params.get("total", "0")
     ext = request.query_params.get("ext", ".mp4")
-    # The browser slices the file itself (4MB), so the whole body here is
+    # The browser slices the file itself (16MB), so the whole body here is
     # bounded by one slice; reading it once is fine.
     body = await request.body()
     try:
-        r = requests.post(
+        r = await run_in_threadpool(
+            requests.post,
             f"{ENGINE_URL}/media/{media_id}/upload"
             f"?offset={int(offset)}&total={int(total)}&ext={ext}",
             data=body,
@@ -70,7 +77,8 @@ async def _status(request: Request) -> Response:
     if not _ID.fullmatch(media_id):
         return JSONResponse({"detail": "bad media id"}, status_code=400)
     try:
-        r = requests.get(f"{ENGINE_URL}/media/{media_id}/status", timeout=5)
+        r = await run_in_threadpool(
+            requests.get, f"{ENGINE_URL}/media/{media_id}/status", timeout=5)
     except Exception as e:
         return JSONResponse({"detail": f"caption engine unreachable: {e}"},
                             status_code=502)

@@ -533,6 +533,23 @@ def test_qud_vad_dip_inside_a_word_is_not_a_breath():
     assert _qud_breath_runs(runs, []) == runs  # no word evidence: all dips are breaths
 
 
+def test_qud_dip_spanning_quiet_word_onsets_is_not_a_breath():
+    """The VAD can miss quiet onsets entirely: a 1.45 s "silence" (2.9-4.35)
+    spans two recited QUD words (measured on the qurancaptions.com demo
+    clip, 55:2). No single word starts before the dip, so the per-word rule
+    missed it and padding pushed the cue start mid-word (and squeezed the
+    whole 55:4 cue away). Union coverage >= 60% proves voicing; a real
+    breath with one over-long stamp clipping its onset stays a breath."""
+    words = [{"start": 0.5, "end": 3.0},
+             {"start": 3.3, "end": 4.1},
+             {"start": 4.1, "end": 6.3}]
+    assert _qud_breath_runs([(2.9, 4.35)], words) == []
+    # real breath: previous word's stamp clips the onset by 0.05 s only
+    words2 = [{"start": 44.0, "end": 44.30},
+              {"start": 44.77, "end": 45.5}]
+    assert _qud_breath_runs([(44.25, 44.77)], words2) == [(44.25, 44.77)]
+
+
 def test_qud_real_breath_still_blanks_a_straddling_cue():
     cue = {"start": 45.5, "end": 46.2}
     out = _qud_trim_silence_overhang([cue], [(45.662, 46.466)])
