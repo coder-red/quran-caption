@@ -1706,6 +1706,18 @@ def _wbw_stem(token: str) -> str:
     return t
 
 
+def _en_stems(token: str) -> set[str]:
+    """Stems of one translation token, splitting hyphenated compounds.
+
+    Glosses write compounds as separate words ("All-Mighty" in Sahih is
+    glossed "the All-Mighty" -> stems {all, mighty} after _wbw_norm splits
+    on the hyphen), so a hyphenated translation token must match on ANY
+    part — otherwise it never matches and the gloss alignment lands early
+    (measured: "Self-Sufficient"/"All-Mighty" cues stopping at "Allah")."""
+    t = (token or "").lower().strip("[]()\"'“”‘’.,;:!?-\u2013\u2014")
+    return {_wbw_stem(p) for p in t.split("-") if p}
+
+
 def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
                        first: int, last: int) -> tuple[int, int]:
     """English slice of the ayah that belongs to the recited word range.
@@ -1718,7 +1730,7 @@ def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
     n = len(en_words)
     if first <= 0 and last >= n_ar:
         return 0, n
-    stems = [_wbw_stem(t) for t in en_words]
+    stems = [_en_stems(t) for t in en_words]
     prop_f = first * n / n_ar
     prop_l = last * n / n_ar
 
@@ -1739,11 +1751,11 @@ def _run_english_edges(en_words: list[str], glosses: list[str], n_ar: int,
     head: list[int] = []
     for i in range(first, min(last, first + 3)):
         cs = _content_of(i)
-        head.extend(j for j, s in enumerate(stems) if s in cs)
+        head.extend(j for j, s in enumerate(stems) if s & cs)
     tail: list[int] = []
     for i in range(max(first, last - 3), last):
         cs = _content_of(i)
-        tail.extend(j for j, s in enumerate(stems) if s in cs)
+        tail.extend(j for j, s in enumerate(stems) if s & cs)
 
     hit_f = _nearest(head, prop_f) if first > 0 else 0
     hit_l = _nearest(tail, prop_l) if last < n_ar else n - 1
@@ -1817,7 +1829,7 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
     n = hi - lo
     if k <= 0 or n < k:
         return None
-    stems = [_wbw_stem(t) for t in en_words[lo:hi]]
+    stems = [_en_stems(t) for t in en_words[lo:hi]]
     cue_sets: list[tuple[set[str], set[str]]] = []
     evidence = 0
     for a, b in ranges:
@@ -1849,7 +1861,7 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
         if j >= n:
             return 0.0
         word = en_words[lo + j - 1]
-        stem = stems[j - 1]
+        stem = _word_core(word)
         bonus = 2.5 if _ends_clause(word) else 0.0
         if stem in _EN_DANGLING:
             bonus -= 9.0
@@ -1876,10 +1888,8 @@ def _gloss_cue_chunks(en_words: list[str], glosses: list[str],
             got_l: set[str] = set()
             for j in range(i + 1, max_j + 1):
                 t = stems[j - 1]
-                if t in content:
-                    got_c.add(t)
-                if t in light:
-                    got_l.add(t)
+                got_c.update(t & content)
+                got_l.update(t & light)
                 score = (3.0 * len(got_c) + 0.8 * len(got_l)
                          - 0.55 * (j - i))
                 if content and len(got_c) == len(content):
@@ -2337,7 +2347,7 @@ def _ar_to_en_pos(gloss: list[str], en_words: list[str],
     if n_ar <= 0 or n_en <= 0:
         return [0] * max(0, n_ar)
     gstems = [set(_wbw_stem(t) for t in _wbw_norm(g)) for g in gloss]
-    estems = [_wbw_stem(w) for w in en_words]
+    estems = [_en_stems(w) for w in en_words]
     NEG = float("-inf")
     dp = [[NEG] * (n_en + 1) for _ in range(n_ar + 1)]; dp[0][0] = 0.0
     bt = [[None] * (n_en + 1) for _ in range(n_ar + 1)]
@@ -2347,7 +2357,7 @@ def _ar_to_en_pos(gloss: list[str], en_words: list[str],
                 continue
             best = NEG; back = None
             if i > 0 and j > 0:
-                sc = 1.0 if estems[j - 1] in gstems[i - 1] else -0.35
+                sc = 1.0 if estems[j - 1] & gstems[i - 1] else -0.35
                 if dp[i - 1][j - 1] + sc > best:
                     best = dp[i - 1][j - 1] + sc; back = (i - 1, j - 1)
             if i > 0 and dp[i - 1][j] - 0.12 > best:
