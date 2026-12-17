@@ -6,16 +6,25 @@
  *
  * Now the picked file goes straight to the caption engine over the same
  * origin (/engine/media/..., a small reverse proxy forwards only those
- * routes), sliced into 16MB pieces addressed by absolute offset. Streamlit
- * only ever receives a tiny .qcap carrier (JSON) describing the file, so
- * neither process ever holds the clip in memory and the upload is limited
- * only by the user's connection.
+ * routes), sliced into pieces addressed by absolute offset. Streamlit only
+ * ever receives a tiny .qcap carrier (JSON) describing the file, so neither
+ * process ever holds the clip in memory and the upload is limited only by
+ * the user's connection.
  *
- * A small Opus soundtrack (opus_proxy.js) is extracted and uploaded FIRST
- * (one network stream at a time — overlapping streams measured far slower
- * through the embedded proxy), so captions can start before the picture
- * lands; the raw picture upload follows in the background. If extraction
- * fails, the engine aligns on the raw upload instead.
+ * The picture starts moving the moment the pick lands — the network is idle
+ * while the browser extracts the Opus soundtrack (opus_proxy.js), so small
+ * raw slices (sized to about two seconds of measured bandwidth) stream during
+ * extraction. When the soundtrack is ready the raw stream pauses at the next
+ * slice boundary, the small soundtrack goes first (captions can start before
+ * the picture lands), and the raw picture then resumes in the background in
+ * 16MB slices. One network stream at a time: overlapping streams measured
+ * slower through the embedded proxy.
+ *
+ * Progress is per byte (XMLHttpRequest upload events) with live speed and
+ * ETA. A dropped connection resumes from the engine's actual file size
+ * instead of restarting a 40MB transfer from zero, and the ids are kept in
+ * sessionStorage so re-picking the same file after a reload resumes (or
+ * skips) the upload.
  *
  * Fallback: if the /engine route answers 404/fails (plain local dev without
  * the proxy), the picked file goes through Streamlit's uploader exactly as
@@ -33,6 +42,11 @@
   // ~300 MB, past which mobile browsers start to die.
   var MAX_PROXY_SECONDS = 2400;
   var CHUNK_BYTES = 16 * 1024 * 1024;
+  // While the soundtrack is being extracted, raw slices are kept short so
+  // the soundtrack can preempt the picture within a couple of seconds.
+  var PREEMPT_SECONDS = 2;
+  var PREEMPT_MIN_BYTES = 512 * 1024;
+  var PREEMPT_MAX_BYTES = 4 * 1024 * 1024;
   // A free host can restart the engine child mid-transfer (OOM / deploy). The
   // embedded proxy then answers 502/503 while it comes back, and the engine's
   // partial file is gone — the uploader must retry the slice long enough for
@@ -44,10 +58,27 @@
   // Server-side cap is authoritative (Python enforces it too, and the engine
   // answers 413); the app tells us its configured cap via this global.
   var DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+  var MIB = 1048576;
 
   function fmtSize(n) {
-    if (n >= 1048576) { return (n / 1048576).toFixed(1) + ' MB'; }
+    if (n >= MIB) { return (n / MIB).toFixed(1) + ' MB'; }
     return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }
+
+  function fmtDuration(sec) {
+    if (!isFinite(sec) || sec < 0) { return ''; }
+    sec = Math.round(sec);
+    if (sec < 60) { return sec + 's'; }
+    var m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) { return m + 'm ' + (s < 10 ? '0' : '') + s + 's'; }
+    var h = Math.floor(m / 60);
+    return h + 'h ' + (m % 60) + 'm';
+  }
+
+  function fmtRate(bps) {
+    if (bps >= 10 * MIB) { return (bps / MIB).toFixed(0) + ' MB/s'; }
+    if (bps >= MIB) { return (bps / MIB).toFixed(2) + ' MB/s'; }
+    return Math.max(0, Math.round(bps / 1024)) + ' KB/s';
   }
 
   function maxBytes() {
@@ -66,6 +97,9 @@
   function note(msg, bad) {
     var el = document.getElementById('qcap-proxy-note');
     if (!el) {
+      // Only the upload card owns the note; once the result view replaces it
+      // the export card's progress poll shows the transfer instead.
+      if (!document.querySelector('[class*="st-key-file_uploader"]')) { return; }
       el = document.createElement('div');
       el.id = 'qcap-proxy-note';
       el.style.cssText = 'font-size:0.82rem;margin:-0.3rem 0 0.6rem;color:#34d399;';
@@ -77,7 +111,7 @@
       }
     }
     el.style.color = bad ? '#f87171' : '#34d399';
-    el.textContent = msg;
+    if (el.textContent !== msg) { el.textContent = msg; }
   }
 
   function isVideo(f) {
@@ -104,64 +138,189 @@
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   }
 
-  // Stream a file to the engine in CHUNK_BYTES slices addressed by absolute
-  // offset. Each slice is retried a few times; a dropped connection just
-  // re-sends that slice at the same offset, never corrupts the file.
-  async function streamToEngine(file, mediaId, ext, onProgress, onBoot) {
+  // Per-file upload state survives a page reload so the same pick resumes a
+  // partial transfer (or reuses a finished copy) instead of starting over.
+  function savedKey(file) {
+    var s = (file.name || '') + '|' + file.size + '|' + (file.lastModified || 0);
+    var h = 5381;
+    for (var i = 0; i < s.length; i++) {
+      h = ((h * 33) ^ s.charCodeAt(i)) >>> 0;
+    }
+    return 'qcap_up_' + h.toString(36);
+  }
+
+  function loadSaved(key) {
+    try {
+      var v = JSON.parse(sessionStorage.getItem(key) || 'null');
+      return (v && typeof v === 'object') ? v : null;
+    } catch (e) { return null; }
+  }
+
+  function storeSaved(key, val) {
+    try { sessionStorage.setItem(key, JSON.stringify(val)); } catch (e) {}
+  }
+
+  // Rolling ~5 s throughput meter. Emits e.g. "Video 42% · 0.35 MB/s · 1m 20s left"
+  // on every byte progress event.
+  function makeMeter(label, total, onText) {
+    var samples = [];
+    var last = 0;
+    function speed() {
+      if (samples.length < 2) { return 0; }
+      var a = samples[0], b = samples[samples.length - 1];
+      var dt = (b.t - a.t) / 1000;
+      if (dt <= 0.1) { return 0; }
+      var db = b.b - a.b;
+      return db > 0 ? db / dt : 0;
+    }
+    function push(bytes) {
+      if (bytes < last) { samples = []; }  // restarted from an earlier offset
+      last = bytes;
+      var now = Date.now();
+      samples.push({ t: now, b: bytes });
+      while (samples.length > 2 && now - samples[0].t > 5000) { samples.shift(); }
+      if (bytes >= total) { return; }
+      var pct = Math.max(0, Math.min(99, Math.floor((bytes * 100) / total)));
+      var txt = label + ' ' + pct + '%';
+      var sp = speed();
+      if (sp > 0) {
+        txt += ' · ' + fmtRate(sp) + ' · ' + fmtDuration((total - bytes) / sp) + ' left';
+      }
+      onText(txt);
+    }
+    function reset(bytes) {
+      samples = [{ t: Date.now(), b: bytes || 0 }];
+      last = bytes || 0;
+    }
+    return { push: push, speed: speed, reset: reset };
+  }
+
+  function uploadUrl(mediaId, offset, total, ext) {
+    return '/engine/media/' + mediaId + '/upload?offset=' + offset
+      + '&total=' + total + '&ext=' + encodeURIComponent(ext);
+  }
+
+  function engineStatus(mediaId) {
+    return fetch('/engine/media/' + mediaId + '/status', { method: 'GET', cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .catch(function () { return null; });
+  }
+
+  // One slice via XMLHttpRequest so the browser reports per-byte progress
+  // (fetch has no upload progress events). Resolves null on a network error.
+  function postSlice(url, slice, onBytes) {
+    return new Promise(function (resolve) {
+      if (typeof XMLHttpRequest === 'undefined') {
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: slice,
+        }).then(function (r) { resolve({ ok: r.ok, status: r.status }); })
+          .catch(function () { resolve(null); });
+        return;
+      }
+      var xhr = new XMLHttpRequest();
+      var settled = false;
+      function done(v) {
+        if (settled) { return; }
+        settled = true;
+        resolve(v);
+      }
+      xhr.open('POST', url, true);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (xhr.upload && onBytes) {
+        xhr.upload.onprogress = function (e) {
+          if (e && e.lengthComputable) { onBytes(e.loaded); }
+        };
+      }
+      xhr.onload = function () {
+        done({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status });
+      };
+      xhr.onerror = function () { done(null); };
+      xhr.onabort = function () { done(null); };
+      xhr.ontimeout = function () { done(null); };
+      try {
+        xhr.send(slice);
+      } catch (e) {
+        done(null);
+      }
+    });
+  }
+
+  // Stream a file to the engine in slices addressed by absolute offset. One
+  // slice at a time; a dropped connection retries the slice, and if the
+  // engine already holds part of it (409) the stream resumes at the engine's
+  // real size instead of starting the whole file over.
+  async function streamToEngine(file, mediaId, ext, o) {
+    o = o || {};
     var total = file.size;
-    var offset = 0;
+    var offset = o.start || 0;
     var restarts = 0;
     var boot = 0;
+    function report(bytes) {
+      if (o.onProgress) { o.onProgress(Math.max(0, Math.min(total, bytes))); }
+    }
     while (offset < total) {
-      var end = Math.min(total, offset + CHUNK_BYTES);
+      if (o.shouldPause && o.shouldPause()) {
+        return { paused: true, offset: offset };
+      }
+      var want = typeof o.chunk === 'function' ? o.chunk() : (o.chunk || CHUNK_BYTES);
+      var end = Math.min(total, offset + Math.max(1, want));
       var slice = file.slice(offset, end);
       var attempt = 0;
+      var advanced = false;
       for (;;) {
-        try {
-          var resp = await fetch('/engine/media/' + mediaId + '/upload?offset=' + offset
-              + '&total=' + total + '&ext=' + encodeURIComponent(ext), {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: slice,
-          });
-          if (resp.ok) {
-            boot = 0;  // a healthy slice closes the previous outage budget
+        report(offset);
+        var res = await postSlice(uploadUrl(mediaId, offset, total, ext), slice, function (loaded) {
+          report(offset + Math.min(loaded, end - offset));
+        });
+        if (res && res.ok) {
+          boot = 0;
+          offset = end;
+          report(offset);
+          advanced = true;
+          break;
+        }
+        var status = res ? res.status : 0;
+        if (status === 413) { throw new Error('file exceeds the server limit'); }
+        // 409 means the engine's copy is behind or ahead of us. It may also
+        // hold part of THIS slice from a connection that dropped mid-body —
+        // ask it where it is and continue from there.
+        if (status === 409) {
+          restarts += 1;
+          if (restarts > 8) { throw new Error('the server rejected the upload'); }
+          boot = 0;
+          var st = await engineStatus(mediaId);
+          var size = (st && typeof st.size === 'number') ? st.size : -1;
+          if (total > 0 && size >= total) {
+            offset = total;
+            report(total);
             break;
           }
-          if (resp.status === 413) { throw new Error('file exceeds the server limit'); }
-          // 409 means the engine's copy is behind or ahead of us;
-          // restart the whole transfer from zero.
-          if (resp.status === 409) {
-            restarts += 1;
-            if (restarts > 2) { throw new Error('the server rejected the upload'); }
-            boot = 0;  // the engine answered, so it is back; start fresh
-            offset = -1;
-            break;
+          offset = (size > 0 && size < total) ? size : 0;
+          report(offset);
+          break;
+        }
+        if (BOOT_STATUSES[status]) {
+          boot += 1;
+          if (boot > BOOT_RETRIES) {
+            var err = new Error('caption engine is still starting (HTTP ' + status + ')');
+            err.__qcapBoot = true;
+            throw err;
           }
-          if (BOOT_STATUSES[resp.status]) {
-            boot += 1;
-            if (boot > BOOT_RETRIES) {
-              var err = new Error('caption engine is still starting (HTTP ' + resp.status + ')');
-              err.__qcapBoot = true;
-              throw err;
-            }
-            if (onBoot) { onBoot(boot); }
-            await sleep(2000);
-            continue;
-          }
-          attempt += 1;
-          if (attempt >= 4) { throw new Error('upload failed (HTTP ' + resp.status + ')'); }
-        } catch (e) {
-          if (e && e.__qcapBoot) { throw e; }
-          attempt += 1;
-          if (attempt >= 4) { throw e; }
+          if (o.onBoot) { o.onBoot(boot); }
+          await sleep(2000);
+          continue;
+        }
+        attempt += 1;
+        if (attempt >= 4) {
+          throw new Error('upload failed' + (status ? ' (HTTP ' + status + ')' : ''));
         }
         await sleep(1000 * attempt);
       }
-      if (offset === -1) { offset = 0; continue; }
-      offset = end;
-      if (onProgress) { onProgress(offset, total); }
+      if (!advanced && offset >= total) { break; }
     }
+    return { paused: false, offset: offset };
   }
 
   function engineAvailable() {
@@ -266,6 +425,7 @@
     note('Uploading…');
 
     engineAvailable().then(function (ok) {
+      if (seq !== pickSeq) { return; }
       if (!ok) {
         // Plain local dev (no proxy in front): the only path that works is
         // Streamlit's own uploader, exactly as before.
@@ -275,42 +435,24 @@
         return;
       }
 
-      var rawId = uid();
       var rawExt = extOf(f.name) || (isVid ? '.mp4' : '.mp3');
-      var rawStarted = false;
-      var carrierHanded = false;
+      var extractable = (isVid || isAudio(f))
+        && f.size >= MIN_PROXY_BYTES
+        && window.QcapProxy;
+      var key = savedKey(f);
+      var saved = loadSaved(key);
+      if (saved && (saved.total !== f.size || saved.ext !== rawExt)) { saved = null; }
+      var rawId = (saved && typeof saved.rawId === 'string' && saved.rawId) ? saved.rawId : uid();
+      var audioId = (saved && typeof saved.audio === 'string' && saved.audio) ? saved.audio : null;
+      var savedAudio = !!(saved && audioId);
+      var savedRaw = !!(saved && saved.rawId === rawId && saved.total === f.size);
 
-      // ONE network stream at a time. Overlapping the soundtrack and raw
-      // uploads (the Nov-2025 layout) measured 5-10x SLOWER live: the two
-      // slice streams contend on the uplink and serialize through the
-      // embedded proxy, and the soundtrack — the small file Generate waits
-      // on — crawls behind the 40MB picture (144 s for a 2.5MB slice,
-      // measured 2026-12-09). Serialized, the same bytes move at full
-      // uplink speed and captions unlock as early as possible; the raw
-      // picture transfer then runs in the background while styles are
-      // edited, exactly as before. (Extraction still overlaps the ping
-      // and the user's reading time, just not another upload.)
-      var rawPromise = null;
-      function startRaw() {
-        if (rawStarted) { return rawPromise; }
-        rawStarted = true;
-        rawPromise = streamToEngine(f, rawId, rawExt, function (o, t) {
-          if (seq !== pickSeq) { return; }
-          if (o >= t) {
-            note('Video ready');
-            return;
-          }
-          note('Video ' + Math.floor((o * 100) / t) + '%');
-        }, function () {
-          if (seq === pickSeq) { note('Reconnecting…'); }
-        }).catch(function () {
-          if (seq === pickSeq) {
-            note('Upload failed — pick again', true);
-          }
-        });
-        return rawPromise;
+      function persist() {
+        storeSaved(key, { rawId: rawId, ext: rawExt, total: f.size, audio: audioId });
       }
+      persist();
 
+      var carrierHanded = false;
       function deliverCarrier(alignId) {
         if (seq !== pickSeq || carrierHanded) { return; }
         carrierHanded = true;
@@ -322,39 +464,152 @@
         hand(input, carrier);
       }
 
-      var extractable = (isVid || isAudio(f))
-        && f.size >= MIN_PROXY_BYTES
-        && window.QcapProxy;
+      var raw = {
+        id: rawId, ext: rawExt, pos: 0, paused: false, running: false,
+        done: false, failed: false, small: extractable && !savedAudio, waiters: [],
+      };
+      var rawMeter = makeMeter('Video', f.size, function (txt) {
+        if (seq === pickSeq && !raw.paused) { note(txt); }
+      });
+
+      function rawIdle() {
+        if (!raw.running) { return Promise.resolve(); }
+        return new Promise(function (res) { raw.waiters.push(res); });
+      }
+
+      function rawChunk() {
+        if (!raw.small) { return CHUNK_BYTES; }
+        var sp = rawMeter.speed();
+        var want = sp > 0 ? Math.round(sp * PREEMPT_SECONDS) : 1024 * 1024;
+        return Math.max(PREEMPT_MIN_BYTES, Math.min(PREEMPT_MAX_BYTES, want));
+      }
+
+      async function pumpRaw() {
+        if (raw.running || raw.done || raw.failed || seq !== pickSeq) { return; }
+        raw.running = true;
+        try {
+          var res = await streamToEngine(f, raw.id, raw.ext, {
+            start: raw.pos,
+            chunk: rawChunk,
+            shouldPause: function () { return raw.paused || seq !== pickSeq; },
+            onProgress: function (bytes) { rawMeter.push(bytes); },
+            onBoot: function () { if (seq === pickSeq) { note('Reconnecting…'); } },
+          });
+          raw.pos = res.offset;
+          if (!res.paused) {
+            raw.done = true;
+            persist();
+            if (seq === pickSeq) { note('Video ready'); }
+          }
+        } catch (e) {
+          raw.failed = true;
+          if (seq === pickSeq) { note('Upload failed — pick again', true); }
+        }
+        raw.running = false;
+        var ws = raw.waiters;
+        raw.waiters = [];
+        for (var i = 0; i < ws.length; i++) { ws[i](); }
+      }
+
+      function pauseRaw() {
+        raw.paused = true;
+        raw.small = false;
+        return rawIdle();
+      }
+
+      function rawGo() {
+        raw.paused = false;
+        raw.small = false;
+        if (raw.running) { return; }
+        rawMeter.reset(raw.pos);
+        if (!raw.done && !raw.failed && seq === pickSeq) { pumpRaw(); }
+      }
+
+      // Kick the picture upload off; a saved partial copy on the engine is
+      // resumed from its real size instead of re-sending finished bytes.
+      function bootRaw() {
+        if (!savedRaw) {
+          rawMeter.reset(0);
+          pumpRaw();
+          return;
+        }
+        engineStatus(raw.id).then(function (st) {
+          if (seq !== pickSeq) { return; }
+          var size = (st && typeof st.size === 'number') ? st.size : 0;
+          if ((st && st.complete) || (f.size > 0 && size >= f.size)) {
+            raw.pos = f.size;
+            raw.done = true;
+            if (seq === pickSeq) { note('Video ready'); }
+            return;
+          }
+          if (size > 0 && size < f.size) { raw.pos = size; }
+          rawMeter.reset(raw.pos);
+          pumpRaw();
+        });
+      }
 
       if (!extractable) {
-        startRaw();
-        deliverCarrier(rawId);
+        bootRaw();
+        deliverCarrier(raw.id);
         return;
       }
 
-      probeDuration(f).then(function (sec) {
-        if (sec > MAX_PROXY_SECONDS) { throw new Error('clip too long to extract'); }
-        return window.QcapProxy.buildAudioProxy(f, { bitrate: 32000, format: 'ogg_opus' });
-      }).then(function (res) {
-        var aid = uid();
-        var pf = new File([res.file], baseOf(f.name) + '.audio.ogg', { type: 'audio/ogg' });
-        return streamToEngine(pf, aid, '.ogg', function (o, t) {
-          if (seq === pickSeq) {
-            note('Audio ' + Math.floor((o * 100) / t) + '%');
+      function checkSavedAudio() {
+        if (!savedAudio) { return Promise.resolve(false); }
+        return engineStatus(audioId).then(function (st) {
+          return !!(st && st.complete);
+        });
+      }
+
+      checkSavedAudio().then(function (haveAudio) {
+        if (seq !== pickSeq) { return; }
+        if (haveAudio) {
+          raw.small = false;
+          note('Audio ready');
+          deliverCarrier(audioId);
+          bootRaw();
+          return;
+        }
+        // Start moving the picture right away: the network was idle while
+        // the soundtrack was being extracted in the browser.
+        bootRaw();
+        var extracting = probeDuration(f).then(function (sec) {
+          if (sec > MAX_PROXY_SECONDS) { throw new Error('clip too long to extract'); }
+          return window.QcapProxy.buildAudioProxy(f, { bitrate: 32000, format: 'ogg_opus' });
+        });
+        extracting.then(function (res) {
+          if (seq !== pickSeq) { return null; }
+          // Give the small soundtrack priority at the next slice boundary.
+          return pauseRaw().then(function () {
+            if (seq !== pickSeq) { return null; }
+            var aid = uid();
+            var pf = new File([res.file], baseOf(f.name) + '.audio.ogg', { type: 'audio/ogg' });
+            var audioMeter = makeMeter('Audio', pf.size, function (txt) {
+              if (seq === pickSeq) { note(txt); }
+            });
+            audioMeter.reset(0);
+            return streamToEngine(pf, aid, '.ogg', {
+              start: 0,
+              chunk: CHUNK_BYTES,
+              onProgress: function (bytes) { audioMeter.push(bytes); },
+              onBoot: function () { if (seq === pickSeq) { note('Reconnecting…'); } },
+            }).then(function () { return aid; });
+          });
+        }).then(function (aid) {
+          if (seq !== pickSeq) { return; }
+          if (aid) {
+            audioId = aid;
+            persist();
+            note('Audio ready');
+            deliverCarrier(aid);
           }
-        }, function () {
-          if (seq === pickSeq) { note('Reconnecting…'); }
-        }).then(function () { return aid; });
-      }).then(function (aid) {
-        if (seq !== pickSeq) { return; }
-        note('Audio ready');
-        deliverCarrier(aid);
-        startRaw();
-      }).catch(function () {
-        if (seq !== pickSeq) { return; }
-        note('Using the file', true);
-        startRaw();
-        deliverCarrier(rawId);
+          rawGo();
+        }).catch(function () {
+          if (seq !== pickSeq) { return; }
+          note('Using the file', true);
+          deliverCarrier(raw.id);
+          rawGo();
+        });
       });
     });
   }, true);

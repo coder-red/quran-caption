@@ -1104,8 +1104,20 @@ def _video_upload_watch():
         st.rerun()
         return
     pct = (size / total) if total else 0.0
-    st.progress(min(max(pct, 0.0), 0.99),
-                text=f"Video {size / 1e6:.0f}/{total / 1e6:.0f} MB")
+    txt = f"Video {size / 1e6:.0f}/{total / 1e6:.0f} MB"
+    now = time.time()
+    prev_t = ss.get("_vup_t")
+    prev_b = ss.get("_vup_b")
+    if total and prev_t and prev_b is not None and size > prev_b:
+        dt = now - prev_t
+        if 0.2 <= dt <= 15:
+            speed = (size - prev_b) / dt
+            if speed > 0:
+                txt += (f" · {speed / 1e6:.2f} MB/s · "
+                        f"{_fmt_eta((total - size) / speed)} left")
+    ss["_vup_t"] = now
+    ss["_vup_b"] = size
+    st.progress(min(max(pct, 0.0), 0.99), text=txt)
 
 
 def ensure_media():
@@ -1170,6 +1182,17 @@ def ensure_video_preview():
         url = publish_media(ss["video_media_id"])
         if url:
             ss["preview_video_uri"] = url
+
+
+def _fmt_eta(sec: float) -> str:
+    sec = int(max(0, round(sec)))
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m"
 
 
 def generate_button_html(pct: int, label: str, done: bool = False) -> str:
@@ -1314,6 +1337,8 @@ if ss["align_result"] is None:
                 ss["preview_video_uri"] = None
                 ss["preview_video_tried"] = False
                 ss["media_upload_pct"] = None
+                ss["_vup_t"] = None
+                ss["_vup_b"] = None
             if source_is_video():
                 st.caption(source_video_name())
             elif carrier and not carrier.get("is_video"):

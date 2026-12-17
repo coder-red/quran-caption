@@ -216,12 +216,201 @@ VIDEO_DRIVE = textwrap.dedent("""
         var rawCalls = uploads.filter(function (c) { return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
         assert(aidCalls.length >= 1, 'the soundtrack was streamed to the engine');
         assert(rawCalls.length >= 1, 'the raw video was streamed to the engine');
-        assert(__fetchCalls.indexOf(aidCalls[aidCalls.length - 1]) < __fetchCalls.indexOf(rawCalls[0]),
-               'the soundtrack finishes before the picture upload starts (serialized streams)');
+        // The picture moves while the soundtrack is extracted in the browser
+        // (the network used to sit idle for the whole extraction); the
+        // soundtrack preempts it at a slice boundary, never overlapping it.
         assert(window.__qcapSource && window.__qcapSource.name === 'recitation.mp4',
                'the picked file stays in memory for the Blob preview');
         console.log(JSON.stringify({ ok: true, align: doc.media_id, raw: doc.video_media_id,
                                      slices: uploads.length }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+PREEMPT_DRIVE = textwrap.dedent("""
+    // The network must move from the moment of the pick: raw picture slices
+    // run while the browser extracts the soundtrack, then the soundtrack
+    // preempts at the next slice boundary, and the picture resumes after.
+    // Never two uploads in flight. Progress carries speed and ETA.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var __active = 0, __maxActive = 0, __calls = [], __noteSnaps = [];
+    var __proxyDoneAt = 0, __firstUploadAt = 0;
+    function XMLHttpRequest() {
+      this.upload = {};
+      this.status = 0;
+      this._headers = {};
+    }
+    XMLHttpRequest.prototype.open = function (method, url) {
+      this._method = method; this._url = String(url);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) { this._headers[k] = v; };
+    XMLHttpRequest.prototype.send = function (body) {
+      var self = this;
+      if (!__firstUploadAt) { __firstUploadAt = Date.now(); }
+      __calls.push({ url: self._url, body: body, t: Date.now() });
+      __active++;
+      if (__active > __maxActive) { __maxActive = __active; }
+      var total = (body && body.size) || 0;
+      setTimeout(function () {
+        if (self.upload && self.upload.onprogress) {
+          self.upload.onprogress({ lengthComputable: true, loaded: Math.floor(total / 2), total: total });
+          var n = document.getElementById('qcap-proxy-note');
+          __noteSnaps.push(n ? n.textContent : '');
+        }
+      }, 60);
+      setTimeout(function () {
+        if (self.upload && self.upload.onprogress) {
+          self.upload.onprogress({ lengthComputable: true, loaded: total, total: total });
+          var n = document.getElementById('qcap-proxy-note');
+          __noteSnaps.push(n ? n.textContent : '');
+        }
+        __active--;
+        self.status = 200;
+        if (self.onload) { self.onload(); }
+      }, 120);
+    };
+    var MAIN = __input();
+    MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
+    window.QcapProxy = {
+      buildAudioProxy: function (f, o) {
+        return new Promise(function (res) {
+          setTimeout(function () {
+            __proxyDoneAt = Date.now();
+            res({
+              file: new File([new Uint8Array(500000)], 'recitation.ogg', { type: 'audio/ogg' }),
+              bytes: 500000, originalBytes: 40000000, ratio: 0.0125,
+              format: 'ogg_opus', durationSec: 480
+            });
+          }, 250);
+        });
+      }
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      var n = document.getElementById('qcap-proxy-note');
+      return n && /Video ready/.test(n.textContent || '');
+    }, function () {
+      var carrier = MAIN.files && MAIN.files[0];
+      assert(carrier && carrier.name === 'caption_carrier.qcap', 'carrier handed over');
+      carrier.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.media_id !== doc.video_media_id, 'separate soundtrack and raw ids');
+        var raw = __calls.filter(function (c) { return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        var aud = __calls.filter(function (c) { return c.url.indexOf('/media/' + doc.media_id + '/') >= 0; });
+        assert(raw.length >= 2, 'raw picture slices must stream, got ' + raw.length);
+        assert(aud.length === 1, 'one soundtrack slice, got ' + aud.length);
+        assert(__maxActive === 1, 'never two uploads in flight, max=' + __maxActive);
+        assert(__firstUploadAt && __firstUploadAt <= __proxyDoneAt,
+               'picture upload must start before the soundtrack extraction finishes');
+        var audIdx = __calls.indexOf(aud[0]);
+        var rawBefore = __calls.slice(0, audIdx).filter(function (c) {
+          return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        var rawAfter = __calls.slice(audIdx + 1).filter(function (c) {
+          return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        assert(rawBefore.length >= 1, 'picture moved during extraction');
+        assert(rawAfter.length >= 1, 'picture resumed after the soundtrack');
+        // The raw slices must cover every byte exactly once, in order.
+        var pos = 0;
+        raw.forEach(function (c) {
+          var off = Number((/offset=(\\d+)/.exec(c.url) || [])[1]);
+          assert(off === pos, 'raw slices contiguous: expected ' + pos + ', got ' + off);
+          pos += c.body.size;
+        });
+        assert(pos === 40000000, 'raw slices cover the whole file, got ' + pos);
+        var shown = __noteSnaps.filter(function (t) { return /MB\\/s|KB\\/s/.test(t) && /left/.test(t); });
+        assert(shown.length >= 1, 'progress note must show speed and ETA, saw ' + JSON.stringify(__noteSnaps.slice(0, 8)));
+        console.log(JSON.stringify({ ok: true, calls: __calls.length, raw: raw.length }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    }, 4000);
+""")
+
+RESUME_ON_409_DRIVE = textwrap.dedent("""
+    // A slice that dropped mid-body leaves partial bytes on the engine; the
+    // 409 answer must resume from the engine's real size, not from zero.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('clip.mp3', 'audio/mpeg', 3000000)];
+    var uploads = [];
+    __fetchBehavior = function (url) {
+      if (/\\/engine\\/media\\/ping/.test(url)) { return { ok: true, status: 200, json: { ok: true } }; }
+      if (/\\/status$/.test(url)) {
+        return { ok: true, status: 200, json: { size: 1500000, total: 3000000, complete: false } };
+      }
+      if (/\\/upload/.test(url)) {
+        uploads.push(url);
+        if (uploads.length === 1) { return { ok: false, status: 409 }; }
+        return { ok: true, status: 200 };
+      }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () { return uploads.length >= 2; }, function () {
+      setTimeout(function () {
+        var offs = uploads.map(function (u) { return Number((/offset=(\\d+)/.exec(u) || [])[1]); });
+        assert(offs.length === 2, 'exactly one resume slice, got ' + JSON.stringify(offs));
+        assert(offs[0] === 0 && offs[1] === 1500000,
+               'must resume at the engine size after 409, got ' + JSON.stringify(offs));
+        var ups = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+        var body = ups[ups.length - 1].opts.body;
+        assert(body && body.size === 1500000, 'resumed slice covers the rest of the file');
+        console.log(JSON.stringify({ ok: true, offs: offs }));
+      }, 60);
+    }, 4000);
+""")
+
+SAVED_STATE_DRIVE = textwrap.dedent("""
+    // Re-picking the same file after a reload must reuse the finished engine
+    // copy (same id, zero bytes re-sent) instead of uploading it again.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var __store = {};
+    var sessionStorage = {
+      getItem: function (k) { return Object.prototype.hasOwnProperty.call(__store, k) ? __store[k] : null; },
+      setItem: function (k, v) { __store[k] = String(v); },
+      removeItem: function (k) { delete __store[k]; }
+    };
+    var MAIN = __input();
+    MAIN.files = [__makeFile('lecture.mp3', 'audio/mpeg', 3000000)];
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap'
+        && __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); }).length >= 1;
+    }, function () {
+      var carrier1 = MAIN.files[0];
+      carrier1.text().then(function (txt1) {
+        var doc1 = JSON.parse(txt1);
+        assert(doc1.media_id, 'first pick got an engine id');
+        var uploads1 = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); }).length;
+        var FILE2 = __makeFile('lecture.mp3', 'audio/mpeg', 3000000);
+        MAIN.files = [FILE2];
+        __fetchBehavior = function (url) {
+          if (/\\/engine\\/media\\/ping/.test(url)) { return { ok: true, status: 200, json: { ok: true } }; }
+          if (/\\/status$/.test(url)) {
+            return { ok: true, status: 200, json: { size: 3000000, total: 3000000, complete: true } };
+          }
+          return { ok: true, status: 200 };
+        };
+        __changeHandler({ target: MAIN, stopPropagation: function () {},
+                          stopImmediatePropagation: function () {} });
+        waitFor(function () {
+          return MAIN.files && MAIN.files[0] && MAIN.files[0] !== carrier1
+            && MAIN.files[0].name === 'caption_carrier.qcap';
+        }, function () {
+          MAIN.files[0].text().then(function (txt2) {
+            var doc2 = JSON.parse(txt2);
+            assert(doc2.media_id === doc1.media_id,
+                   'second pick must reuse the saved engine id: ' + doc2.media_id + ' vs ' + doc1.media_id);
+            var uploads2 = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); }).length;
+            assert(uploads2 === uploads1,
+                   'finished copy must not be re-sent, got ' + uploads2 + ' vs ' + uploads1);
+            var statuses = __fetchCalls.filter(function (c) { return /\\/status$/.test(c.url); });
+            assert(statuses.length >= 1 && statuses[statuses.length - 1].url.indexOf(doc1.media_id) >= 0,
+                   'the saved id was checked on the engine');
+            console.log(JSON.stringify({ ok: true, id: doc1.media_id }));
+          }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+        });
       }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
     });
 """)
@@ -499,3 +688,18 @@ def test_offset_mismatch_restarts_the_stream(tmp_path):
 @node_only
 def test_engine_restart_mid_upload_retries_the_slice(tmp_path):
     assert _run(tmp_path, "boot.js", BOOT_RETRY_DRIVE)["ok"]
+
+
+@node_only
+def test_picture_streams_during_extraction_and_soundtrack_preempts(tmp_path):
+    assert _run(tmp_path, "preempt.js", PREEMPT_DRIVE)["ok"]
+
+
+@node_only
+def test_409_resumes_from_the_engines_actual_size(tmp_path):
+    assert _run(tmp_path, "resume409.js", RESUME_ON_409_DRIVE)["ok"]
+
+
+@node_only
+def test_repicking_the_same_file_reuses_the_finished_copy(tmp_path):
+    assert _run(tmp_path, "saved.js", SAVED_STATE_DRIVE)["ok"]
