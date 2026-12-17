@@ -44,6 +44,7 @@ def _read_asset(name: str) -> str:
 
 _PROXY_JS = (
     f"window.__qcapMaxBytes={_MAX_UPLOAD_BYTES};\n"
+    + _read_asset("local_render.js") + "\n"
     + _read_asset("opus_proxy.js") + "\n" + _read_asset("auto_proxy.js")
 )
 
@@ -412,6 +413,17 @@ a.dl-btn {
 a.dl-btn:hover { filter: brightness(1.07); }
 a.dl-btn:active { transform: translateY(1px); }
 
+/* Local browser render: frontend/local_render.js drives this block in place
+   (status, progress, preview, download). The server fallback stays hidden
+   until a local render fails (body.lr-fallback-on). */
+.lr-status { font-size: 0.86rem; color: #cbd5e1; margin-top: 0.45rem; min-height: 1.2em; }
+.lr-status.lr-ok { color: #34D399; }
+.lr-status.lr-err { color: #F87171; }
+.lr-bar { height: 8px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; margin-top: 0.35rem; display: none; }
+.lr-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #10B981, #D4AF37); transition: width 120ms linear; }
+div[data-testid="stVerticalBlock"]:is([class*="st-key-lr_fallback_box"]) { display: none; }
+body.lr-fallback-on div[data-testid="stVerticalBlock"]:is([class*="st-key-lr_fallback_box"]) { display: block !important; }
+
 /* Streamlit renders a chip for the uploaded (carrier) file; the app shows the
    real file's name and size itself, so the chip is hidden. */
 [data-testid="stFileUploaderFile"],
@@ -585,6 +597,11 @@ ss.setdefault("render_started", None)
 ss.setdefault("render_url", None)
 ss.setdefault("render_name", None)
 ss.setdefault("render_file", None)
+# Local (in-browser) burn-in: the nonce starts one render, the name labels
+# the downloaded MP4. Both stay in session_state so a rerun re-emits the
+# same panel and frontend/local_render.js re-populates it without restarting.
+ss.setdefault("local_render_nonce", None)
+ss.setdefault("local_render_name", None)
 # media_id of the video, uploaded separately at the burn-in step when the
 # recitation itself was an audio file (captions still need something to burn
 # into).
@@ -1051,6 +1068,38 @@ def drop_media_bytes():
     ss["file_bytes"] = None
 
 
+def local_render_mode() -> bool:
+    """The picked video can be burned in by the browser (WebCodecs)."""
+    return bool((ss.get("file_meta") or {}).get("local_render"))
+
+
+def local_render_html(segments, lang, styles, width, height, filename) -> str:
+    """Config block for frontend/local_render.js (one nonce = one render)."""
+    import base64 as _b64
+    nonce = ss.get("local_render_nonce") or ""
+    cfg = {
+        "segs": [
+            {"start": float(s["start"]), "end": float(s["end"]),
+             "text_ar": s.get("text_ar") or "", "text_en": s.get("text_en") or ""}
+            for s in segments
+        ],
+        "lang": lang,
+        "style": dict(styles),
+        "width": width,
+        "height": height,
+        "filename": filename,
+    }
+    raw = json.dumps(cfg, ensure_ascii=True, separators=(",", ":"))
+    cfg_b64 = _b64.b64encode(raw.encode()).decode()
+    return (
+        f'<div id="qcap-lr" data-nonce="{html.escape(nonce)}" data-cfg="{cfg_b64}">'
+        '<div id="qcap-lr-status" class="lr-status">Ready</div>'
+        '<div id="qcap-lr-bar" class="lr-bar"><div id="qcap-lr-fill" class="lr-fill"></div></div>'
+        '<div id="qcap-lr-result"></div>'
+        '</div>'
+    )
+
+
 def carrier_mode() -> bool:
     return bool((ss.get("file_meta") or {}).get("carrier"))
 
@@ -1092,6 +1141,10 @@ def _video_upload_watch():
         return
     total = st_["total"] or 0
     size = st_["size"]
+    if not total and not st_["complete"]:
+        # No transfer has started for this id (local-render clips keep the
+        # picture in the browser until a fallback needs it).
+        return
     if st_["complete"] or (total and size >= total):
         ss["video_uploaded"] = True
         try:
@@ -1320,6 +1373,7 @@ if ss["align_result"] is None:
                         or meta_name.lower().endswith((".mp4", ".webm", ".mov", ".avi", ".mkv"))
                     ),
                     "carrier": bool(carrier),
+                    "local_render": bool(carrier.get("local_render")) if carrier else False,
                 }
                 ss["align_result"] = None
                 ss["align_key"] = None
@@ -1333,6 +1387,8 @@ if ss["align_result"] is None:
                 ss["render_job_id"] = None
                 ss["render_url"] = None
                 ss["render_name"] = None
+                ss["local_render_nonce"] = None
+                ss["local_render_name"] = None
                 ss["media_url"] = None
                 ss["preview_video_uri"] = None
                 ss["preview_video_tried"] = False
@@ -1550,14 +1606,16 @@ if ss["align_result"] is not None and ss["segments"]:
         # Subtitles are burned into the MP4; no separate SRT/VTT downloads.
         srt_content = srt_from_segments(ss["segments"], ss["lang"])
 
+        _meta = ss.get("file_meta") or {}
+        _local = local_render_mode()
         _choices = list(RESOLUTIONS.keys())
-        if _LOW_CPU:
+        if _LOW_CPU and not _local:
             _choices = [k for k in _choices if (RESOLUTIONS[k][1] or 0) <= 720]
         res_label = st.selectbox(
             "Output resolution", _choices,
-            index=_choices.index("720p") if _LOW_CPU and "720p" in _choices else 0,
+            index=_choices.index("720p") if _LOW_CPU and not _local and "720p" in _choices else 0,
         )
-        if _LOW_CPU:
+        if _LOW_CPU and not _local:
             st.caption("Up to 720p on this host.")
         res_w, res_h = RESOLUTIONS[res_label]
 
@@ -1565,64 +1623,119 @@ if ss["align_result"] is not None and ss["segments"]:
         # through Streamlit); the MP4 burns into THAT upload. An audio pick
         # has no picture, so the video is asked for here (once, at render
         # time).
-        _meta = ss.get("file_meta") or {}
         _from_video = source_is_video()
         _vup = bool(ss.get("video_uploaded"))
-        if _from_video:
-            if not _vup:
-                # Live progress of the direct-to-engine transfer; the host
-                # must not stream it a second time for the render.
-                _video_upload_watch()
-                _vfile = st.file_uploader(
-                    "Pick video again",
-                    type=["mp4", "webm", "mov", "avi", "mkv"],
-                    label_visibility="collapsed",
-                    key=f"video_uploader_fallback_{ss['media_id']}",
-                )
-                if _vfile is not None:
-                    _verr = ensure_render_video(_vfile)
-                    if _verr:
-                        st.error(_verr)
-                    else:
-                        st.rerun()
-        else:
-            # The uploader is only rendered until the video is on the
-            # engine: Streamlit keeps every uploaded file in memory
-            # (BytesIO) for as long as its widget exists, and a 40MB+
-            # video held for the rest of the session is part of what
-            # OOM-killed the 512MB host.
-            if not _vup:
-                _vfile = st.file_uploader(
-                    "Video for the burned-in MP4",
-                    type=["mp4", "webm", "mov", "avi", "mkv"],
-                    label_visibility="collapsed",
-                    # A new clip gets a fresh widget, so the previous
-                    # clip's video can never be rendered under the new
-                    # captions.
-                    key=f"video_uploader_{ss['media_id']}",
-                )
-                if _vfile is not None:
-                    _verr = ensure_render_video(_vfile)
-                    if _verr:
-                        st.error(_verr)
-                    else:
-                        # Drop the uploader (and with it the in-memory
-                        # file) and swap the preview to the real picture.
-                        st.rerun()
-
         # Without the picture there is nothing to burn into, so the render
         # stays locked instead of failing in FFmpeg (it needs a video stream).
         _needs_video = not ss.get("video_uploaded")
-        render_clicked = st.button(
-            "Render MP4 with captions", type="primary", width="stretch",
-            disabled=_needs_video, icon=":material/movie:",
-        )
+        render_clicked = False
+        if _local:
+            # The picked video never left this browser: the MP4 is burned in
+            # locally (frontend/local_render.js, WebCodecs) at full
+            # resolution — the free host's 720p clamp does not apply.
+            if st.button(
+                "Render MP4 with captions", type="primary", width="stretch",
+                icon=":material/movie:",
+            ):
+                _nonce = uuid.uuid4().hex
+                ss["local_render_nonce"] = _nonce
+                ss["local_render_name"] = f"quran_captions_{_nonce[:8]}.mp4"
+                prune_renders([ss.get("render_file")])
+                ss["render_file"] = None
+                ss["render_url"] = None
+                ss["render_name"] = None
+                ss["render_job_id"] = None
+            if ss.get("local_render_nonce"):
+                st.html(
+                    local_render_html(
+                        ss["segments"], ss["lang"], ss["styles"],
+                        res_w, res_h,
+                        ss.get("local_render_name") or "quran_captions.mp4",
+                    ),
+                    unsafe_allow_javascript=True,
+                )
+            # Last resort when the browser cannot render: shown by JS once
+            # the local render fails, so the picture streams to the engine
+            # and the server burns it exactly as before.
+            with st.container(key="lr_fallback_box"):
+                if _from_video and not _vup:
+                    _video_upload_watch()
+                    _vfile = st.file_uploader(
+                        "Pick video again",
+                        type=["mp4", "webm", "mov", "avi", "mkv"],
+                        label_visibility="collapsed",
+                        key=f"video_uploader_lr_{ss['media_id']}",
+                    )
+                    if _vfile is not None:
+                        _verr = ensure_render_video(_vfile)
+                        if _verr:
+                            st.error(_verr)
+                        else:
+                            st.rerun()
+                render_clicked = st.button(
+                    "Render on the server", width="stretch",
+                    disabled=_needs_video, icon=":material/cloud_upload:",
+                )
+        else:
+            if _from_video:
+                if not _vup:
+                    # Live progress of the direct-to-engine transfer; the host
+                    # must not stream it a second time for the render.
+                    _video_upload_watch()
+                    _vfile = st.file_uploader(
+                        "Pick video again",
+                        type=["mp4", "webm", "mov", "avi", "mkv"],
+                        label_visibility="collapsed",
+                        key=f"video_uploader_fallback_{ss['media_id']}",
+                    )
+                    if _vfile is not None:
+                        _verr = ensure_render_video(_vfile)
+                        if _verr:
+                            st.error(_verr)
+                        else:
+                            st.rerun()
+            else:
+                # The uploader is only rendered until the video is on the
+                # engine: Streamlit keeps every uploaded file in memory
+                # (BytesIO) for as long as its widget exists, and a 40MB+
+                # video held for the rest of the session is part of what
+                # OOM-killed the 512MB host.
+                if not _vup:
+                    _vfile = st.file_uploader(
+                        "Video for the burned-in MP4",
+                        type=["mp4", "webm", "mov", "avi", "mkv"],
+                        label_visibility="collapsed",
+                        # A new clip gets a fresh widget, so the previous
+                        # clip's video can never be rendered under the new
+                        # captions.
+                        key=f"video_uploader_{ss['media_id']}",
+                    )
+                    if _vfile is not None:
+                        _verr = ensure_render_video(_vfile)
+                        if _verr:
+                            st.error(_verr)
+                        else:
+                            # Drop the uploader (and with it the in-memory
+                            # file) and swap the preview to the real picture.
+                            st.rerun()
+            render_clicked = st.button(
+                "Render MP4 with captions", type="primary", width="stretch",
+                disabled=_needs_video, icon=":material/movie:",
+            )
         if render_clicked:
             if _needs_video:
                 st.stop()
             # The burn-in uses the ORIGINAL video when one was supplied, else
             # the media the captions were made from.
             _render_media_id = ss.get("video_media_id") or ss["media_id"]
+            # After a local-render fallback the picture streams in the
+            # background: the engine's real byte count decides, not just the
+            # session flag, so FFmpeg never opens a half-written file.
+            if ss.get("video_media_id"):
+                _vst = media_store.engine_media_status(API_URL, ss["video_media_id"], timeout=5)
+                if _vst is not None and _vst["total"] and _vst["size"] < _vst["total"]:
+                    st.info("The video is still uploading to the engine.")
+                    st.stop()
             # Render reuses the server-side copy (uploaded once at Generate
             # time) — no second upload. If the engine restarted since, upload
             # once more first.

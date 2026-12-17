@@ -89,6 +89,7 @@ def parse_carrier(data) -> dict | None:
         "is_video": bool(doc.get("is_video")),
         "media_id": media_id,
         "video_media_id": video_id,
+        "local_render": bool(doc.get("local_render")),
     }
 
 

@@ -627,6 +627,121 @@ BOOT_RETRY_DRIVE = textwrap.dedent("""
 """)
 
 
+LOCAL_RENDER_DRIVE = textwrap.dedent("""
+    // With WebCodecs available the picture stays in the browser: only the
+    // soundtrack is uploaded, the carrier asks for local rendering, and the
+    // raw upload is deferred until the local renderer fails and asks for it.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    window.QcapProxy = {
+      buildAudioProxy: function (f, o) {
+        return Promise.resolve({
+          file: new File([new Uint8Array(2000000)], 'a.ogg', { type: 'audio/ogg' }),
+          bytes: 2000000, originalBytes: 40000000, ratio: 0.05,
+          format: 'ogg_opus', durationSec: 480
+        });
+      }
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      var carrier = MAIN.files[0];
+      carrier.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.local_render === true, 'carrier asks for local rendering');
+        assert(doc.media_id && doc.video_media_id && doc.media_id !== doc.video_media_id,
+               'audio id aligns, raw id is reserved for fallback');
+        var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+        var rawBefore = uploads.filter(function (c) {
+          return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        var aud = uploads.filter(function (c) {
+          return c.url.indexOf('/media/' + doc.media_id + '/') >= 0; });
+        assert(aud.length === 1, 'the soundtrack was uploaded, got ' + aud.length);
+        assert(rawBefore.length === 0, 'the raw picture must NOT upload, got ' + rawBefore.length);
+        assert(typeof window.__qcapStartRawUpload === 'function', 'fallback trigger exists');
+        // The server fallback pulls the raw clip only when asked.
+        window.__qcapStartRawUpload();
+        waitFor(function () {
+          return __fetchCalls.filter(function (c) {
+            return /\\/upload/.test(c.url) && c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0;
+          }).length >= 3;
+        }, function () {
+          var raw = __fetchCalls.filter(function (c) {
+            return /\\/upload/.test(c.url) && c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0;
+          });
+          var pos = 0;
+          raw.forEach(function (c) {
+            var off = Number((/offset=(\\d+)/.exec(c.url) || [])[1]);
+            assert(off === pos, 'fallback slices contiguous: expected ' + pos + ', got ' + off);
+            pos += c.opts.body.size;
+          });
+          assert(pos === 40000000, 'fallback covers the whole file, got ' + pos);
+          console.log(JSON.stringify({ ok: true, audio: aud.length, fallback: raw.length }));
+        });
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+LOCAL_RENDER_UNSUPPORTED_DRIVE = textwrap.dedent("""
+    // A browser without WebCodecs keeps the old behaviour: raw + soundtrack
+    // upload, no local_render flag, no deferred fallback.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
+    window.QcapLocalRender = { check: function () { return Promise.reject(new Error('nope')); } };
+    window.QcapProxy = {
+      buildAudioProxy: function () {
+        return Promise.resolve({
+          file: new File([new Uint8Array(2000000)], 'a.ogg', { type: 'audio/ogg' }),
+          bytes: 2000000, originalBytes: 40000000, ratio: 0.05,
+          format: 'ogg_opus', durationSec: 480
+        });
+      }
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      MAIN.files[0].text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.local_render === false, 'unsupported browser must not skip the raw upload');
+        var raw = __fetchCalls.filter(function (c) {
+          return /\\/upload/.test(c.url) && c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        assert(raw.length >= 1, 'raw picture still streams for the server render');
+        console.log(JSON.stringify({ ok: true, raw: raw.length }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+LOCAL_RENDER_SMALL_VIDEO_DRIVE = textwrap.dedent("""
+    // A small video (no audio extraction) still uploads for alignment, but
+    // the browser can burn the MP4 locally at full resolution.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('small.mp4', 'video/mp4', 2000000)];
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      MAIN.files[0].text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.local_render === true, 'small video still gets local render');
+        assert(doc.media_id === doc.video_media_id, 'alignment uses the raw upload');
+        var ups = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+        assert(ups.length === 1, 'small video uploaded for alignment, got ' + ups.length);
+        console.log(JSON.stringify({ ok: true }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+
 def _script(drive: str) -> str:
     with open(os.path.join(ROOT, "frontend", "auto_proxy.js"), encoding="utf-8") as f:
         js = f.read()
@@ -703,3 +818,28 @@ def test_409_resumes_from_the_engines_actual_size(tmp_path):
 @node_only
 def test_repicking_the_same_file_reuses_the_finished_copy(tmp_path):
     assert _run(tmp_path, "saved.js", SAVED_STATE_DRIVE)["ok"]
+
+
+@node_only
+def test_local_render_skips_the_raw_upload_and_defers_the_fallback(tmp_path):
+    res = _run(tmp_path, "local.js", LOCAL_RENDER_DRIVE)
+    assert res["ok"] and res["audio"] == 1 and res["fallback"] == 3
+
+
+@node_only
+def test_local_render_falls_back_to_the_old_upload_when_unsupported(tmp_path):
+    assert _run(tmp_path, "local_unsupported.js", LOCAL_RENDER_UNSUPPORTED_DRIVE)["ok"]
+
+
+@node_only
+def test_small_video_still_offers_local_render(tmp_path):
+    assert _run(tmp_path, "local_small.js", LOCAL_RENDER_SMALL_VIDEO_DRIVE)["ok"]
+
+
+def test_local_renderer_is_injected_before_the_uploader_script():
+    # The local burn-in binds once from the step-1 card; auto_proxy.js asks it
+    # first, so it must be injected ahead of the uploader script.
+    with open(os.path.join(ROOT, "frontend", "app.py"), encoding="utf-8") as f:
+        src = f.read()
+    assert '_read_asset("local_render.js")' in src
+    assert src.index('_read_asset("local_render.js")') < src.index('_read_asset("auto_proxy.js")')

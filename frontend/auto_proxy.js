@@ -411,6 +411,7 @@
     var isVid = isVideo(f);
     window.__qcapSource = f;
     window.__qcapSourceIsVideo = isVid;
+    window.__qcapStartRawUpload = null;
 
     if (f.size > maxBytes()) {
       window.__qcapSource = null;
@@ -424,7 +425,7 @@
 
     note('Uploading…');
 
-    engineAvailable().then(function (ok) {
+    engineAvailable().then(async function (ok) {
       if (seq !== pickSeq) { return; }
       if (!ok) {
         // Plain local dev (no proxy in front): the only path that works is
@@ -453,6 +454,7 @@
       persist();
 
       var carrierHanded = false;
+      var localFlag = false;
       function deliverCarrier(alignId) {
         if (seq !== pickSeq || carrierHanded) { return; }
         carrierHanded = true;
@@ -460,9 +462,25 @@
           name: f.name || 'clip', type: f.type || 'application/octet-stream',
           size: f.size, is_video: isVid, media_id: alignId,
           video_media_id: isVid ? rawId : null,
+          local_render: !!(isVid && localFlag),
         });
         hand(input, carrier);
       }
+
+      // Local burn-in: when the browser has WebCodecs, the picture never has
+      // to leave this computer — only the tiny soundtrack goes to the engine
+      // (captions), and frontend/local_render.js burns the MP4 in place.
+      async function checkLocal() {
+        if (!isVid) { return false; }
+        var LR = window.QcapLocalRender;
+        if (!LR || typeof LR.check !== 'function') { return false; }
+        try {
+          return !!(await LR.check());
+        } catch (e) { return false; }
+      }
+
+      localFlag = await checkLocal();
+      if (seq !== pickSeq) { return; }
 
       var raw = {
         id: rawId, ext: rawExt, pos: 0, paused: false, running: false,
@@ -548,6 +566,17 @@
         });
       }
 
+      // The local renderer failed (or the source is gone): the server can
+      // still burn the captions if the picture is uploaded to the engine.
+      window.__qcapStartRawUpload = function () {
+        if (seq !== pickSeq) { return; }
+        raw.paused = false;
+        raw.small = false;
+        if (raw.done || raw.running) { return; }
+        raw.failed = false;
+        bootRaw();
+      };
+
       if (!extractable) {
         bootRaw();
         deliverCarrier(raw.id);
@@ -567,12 +596,13 @@
           raw.small = false;
           note('Audio ready');
           deliverCarrier(audioId);
-          bootRaw();
+          if (!localFlag) { bootRaw(); }
           return;
         }
         // Start moving the picture right away: the network was idle while
-        // the soundtrack was being extracted in the browser.
-        bootRaw();
+        // the soundtrack was being extracted in the browser. With local
+        // render the picture stays in the browser entirely.
+        if (!localFlag) { bootRaw(); }
         var extracting = probeDuration(f).then(function (sec) {
           if (sec > MAX_PROXY_SECONDS) { throw new Error('clip too long to extract'); }
           return window.QcapProxy.buildAudioProxy(f, { bitrate: 32000, format: 'ogg_opus' });
@@ -603,10 +633,11 @@
             note('Audio ready');
             deliverCarrier(aid);
           }
-          rawGo();
+          if (!localFlag) { rawGo(); }
         }).catch(function () {
           if (seq !== pickSeq) { return; }
           note('Using the file', true);
+          localFlag = false;
           deliverCarrier(raw.id);
           rawGo();
         });

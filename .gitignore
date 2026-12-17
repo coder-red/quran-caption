@@ -27,6 +27,10 @@ __pycache__/
 # Published previews (Streamlit serves ./static — runtime copies of uploads)
 frontend/static/*
 !frontend/static/.gitkeep
+!frontend/static/vendor/
+!frontend/static/vendor/**
+!frontend/static/fonts/
+!frontend/static/fonts/**
 deploy/space/frontend/static/*
 !deploy/space/frontend/static/.gitkeep
 
