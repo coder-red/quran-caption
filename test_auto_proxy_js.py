@@ -533,6 +533,124 @@ TOO_LARGE_DRIVE = textwrap.dedent("""
     });
 """)
 
+BIG_LOCAL_VIDEO_DRIVE = textwrap.dedent("""
+    // A video over the raw-upload cap must NOT be rejected when the browser
+    // renders it locally: the picture stays on this machine and only the
+    // small extracted soundtrack is uploaded to the engine.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    var BIG = 150 * 1024 * 1024;
+    MAIN.files = [__makeFile('huge.mp4', 'video/mp4', BIG)];
+    window.__qcapMaxBytes = 100 * 1024 * 1024;
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    window.QcapProxy = {
+      buildAudioProxy: function (f, o) {
+        return Promise.resolve({
+          file: new File([new Uint8Array(2000000)], 'a.ogg', { type: 'audio/ogg' }),
+          bytes: 2000000, originalBytes: BIG, ratio: 0.013,
+          format: 'ogg_opus', durationSec: 480
+        });
+      }
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      var n = document.getElementById('qcap-proxy-note');
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap'
+        && n && /Audio ready/.test(n.textContent || '');
+    }, function () {
+      var carrier = MAIN.files && MAIN.files[0];
+      assert(carrier && carrier.name === 'caption_carrier.qcap',
+             'big locally-rendered video must reach the uploader as a carrier');
+      carrier.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(!doc.too_large, 'big local-render video must not be flagged too_large');
+        assert(doc.local_render === true, 'carrier asks for local rendering');
+        assert(doc.size === BIG, 'carrier keeps the real size');
+        var uploads = __fetchCalls.filter(function (c) { return c.url.indexOf('/upload') >= 0; });
+        var raw = uploads.filter(function (c) { return c.url.indexOf('/media/' + doc.video_media_id + '/') >= 0; });
+        var aud = uploads.filter(function (c) { return c.url.indexOf('/media/' + doc.media_id + '/') >= 0; });
+        assert(aud.length === 1, 'only the soundtrack was uploaded, got ' + aud.length);
+        assert(raw.length === 0, 'the raw picture must stay local, got ' + raw.length + ' slices');
+        console.log(JSON.stringify({ ok: true, aud: aud.length }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    }, 4000);
+""")
+
+BIG_AUDIO_DRIVE = textwrap.dedent("""
+    // Audio always streams raw for alignment, so the cap still applies.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('lecture.mp3', 'audio/mpeg', 2 * 1024 * 1024)];
+    window.__qcapMaxBytes = 1024 * 1024;
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () { return MAIN.files && MAIN.files[0]; }, function () {
+      var carrier = MAIN.files && MAIN.files[0];
+      carrier.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.too_large === true, 'oversized audio must be flagged too_large');
+        var uploads = __fetchCalls.filter(function (c) { return c.url.indexOf('/upload') >= 0; });
+        assert(uploads.length === 0, 'nothing may stream past the cap');
+        console.log(JSON.stringify({ ok: true }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+BIG_LOCAL_EXTRACT_FAIL_DRIVE = textwrap.dedent("""
+    // A big local-render video whose soundtrack cannot be extracted must
+    // show a clear error instead of streaming the huge raw file.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    var BIG = 150 * 1024 * 1024;
+    MAIN.files = [__makeFile('huge.mp4', 'video/mp4', BIG)];
+    window.__qcapMaxBytes = 100 * 1024 * 1024;
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    window.QcapProxy = {
+      buildAudioProxy: function () { return Promise.reject(new Error('clip too long to extract')); }
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      MAIN.files[0].text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.too_large === true, 'must not hand over an oversized raw fallback');
+        assert(/extract/i.test(doc.error || ''), 'carrier carries a clear error, got ' + doc.error);
+        var uploads = __fetchCalls.filter(function (c) { return c.url.indexOf('/upload') >= 0; });
+        assert(uploads.length === 0, 'no raw bytes may stream past the cap');
+        console.log(JSON.stringify({ ok: true, error: doc.error }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+BIG_LOCAL_ENGINE_DOWN_DRIVE = textwrap.dedent("""
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('huge.mp4', 'video/mp4', 150 * 1024 * 1024)];
+    window.__qcapMaxBytes = 100 * 1024 * 1024;
+    window.__qcapEnginePingRetries = 0;
+    window.QcapLocalRender = { check: function () { return Promise.resolve(true); } };
+    window.QcapProxy = { buildAudioProxy: function () { return Promise.reject(new Error('x')); } };
+    __fetchBehavior = function (url) {
+      if (url.indexOf('/engine/media/ping') >= 0) { return new Error('connection refused'); }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () { return __fetchCalls.length >= 1 && MAIN.files[0]; }, function () {
+      var handed = MAIN.files && MAIN.files[0];
+      handed.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.too_large === true,
+               'an oversized clip must not be handed to the legacy uploader when the engine is down');
+        console.log(JSON.stringify({ ok: true }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
 RESTART_ON_409_DRIVE = textwrap.dedent("""
     function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
     var MAIN = __input();
@@ -791,6 +909,27 @@ def test_oversized_pick_streams_nothing(tmp_path):
 
 
 @node_only
+def test_big_video_with_local_render_skips_the_raw_size_cap(tmp_path):
+    res = _run(tmp_path, "biglocal.js", BIG_LOCAL_VIDEO_DRIVE)
+    assert res["ok"] and res["aud"] == 1
+
+
+@node_only
+def test_oversized_audio_is_still_rejected(tmp_path):
+    assert _run(tmp_path, "bigaudio.js", BIG_AUDIO_DRIVE)["ok"]
+
+
+@node_only
+def test_big_local_video_that_cannot_extract_audio_shows_an_error(tmp_path):
+    assert _run(tmp_path, "bigfail.js", BIG_LOCAL_EXTRACT_FAIL_DRIVE)["ok"]
+
+
+@node_only
+def test_big_clip_is_not_handed_to_streamlit_when_the_engine_is_down(tmp_path):
+    assert _run(tmp_path, "bigdown.js", BIG_LOCAL_ENGINE_DOWN_DRIVE)["ok"]
+
+
+@node_only
 def test_a_late_engine_still_lands_direct(tmp_path):
     assert _run(tmp_path, "late.js", PING_LATE_DRIVE)["ok"]
 
@@ -834,6 +973,14 @@ def test_local_render_falls_back_to_the_old_upload_when_unsupported(tmp_path):
 @node_only
 def test_small_video_still_offers_local_render(tmp_path):
     assert _run(tmp_path, "local_small.js", LOCAL_RENDER_SMALL_VIDEO_DRIVE)["ok"]
+
+
+def test_app_exempts_local_render_from_the_raw_size_cap():
+    with open(os.path.join(ROOT, "frontend", "app.py"), encoding="utf-8") as f:
+        src = f.read()
+    assert 'keep_local = bool(carrier and carrier.get("local_render"))' in src
+    assert "if big > MAX_SIZE and not keep_local:" in src
+    assert 'carrier.get("error") or f"Max' in src
 
 
 def test_local_renderer_is_injected_before_the_uploader_script():

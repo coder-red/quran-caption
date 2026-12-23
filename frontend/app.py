@@ -1326,11 +1326,15 @@ if ss["align_result"] is None:
                 st.error("Pick the file again.")
                 st.stop()
             if carrier and carrier.get("too_large"):
-                st.error(f"Max {MAX_SIZE // (1024 * 1024)}MB.")
+                st.error(carrier.get("error") or f"Max {MAX_SIZE // (1024 * 1024)}MB.")
                 st.stop()
             carrier = carrier if (carrier and not carrier.get("too_large")) else None
             big = carrier["size"] if carrier else uploaded.size
-            if big > MAX_SIZE:
+            # A locally-rendered video never uploads its picture — only the
+            # extracted soundtrack goes to the engine — so the raw-upload cap
+            # does not apply to it.
+            keep_local = bool(carrier and carrier.get("local_render"))
+            if big > MAX_SIZE and not keep_local:
                 st.error(f"Max {MAX_SIZE // (1024 * 1024)}MB.")
                 st.stop()
             meta_name = carrier["name"] if carrier else uploaded.name

@@ -119,6 +119,20 @@
     return /\.(mp4|webm|mov|avi|mkv|m4v|ogv)$/i.test(f.name || '');
   }
 
+  // Can this browser burn a video's captions in locally? When it can, the
+  // picture never leaves the machine — only the tiny extracted soundtrack is
+  // uploaded — so the raw-upload size cap must not reject the pick. Calls
+  // back synchronously when there is nothing to probe (audio, no WebCodecs).
+  function whenLocalChecked(isVid, cb) {
+    if (!isVid) { cb(false); return; }
+    var LR = window.QcapLocalRender;
+    if (!LR || typeof LR.check !== 'function') { cb(false); return; }
+    var p;
+    try { p = LR.check(); } catch (e) { cb(false); return; }
+    if (!p || typeof p.then !== 'function') { cb(!!p); return; }
+    p.then(function (ok) { cb(!!ok); }, function () { cb(false); });
+  }
+
   function isAudio(f) {
     if (/^audio\//.test(f.type || '')) { return true; }
     return /\.(mp3|wav|m4a|ogg|aac|flac|opus)$/i.test(f.name || '');
@@ -366,6 +380,17 @@
     return new File([bytes], 'caption_carrier.qcap', { type: 'application/qcap' });
   }
 
+  function oversized(input, f, isVid, msg, errText) {
+    window.__qcapSource = null;
+    note(msg || ('Max ' + fmtSize(maxBytes())), true);
+    var doc = {
+      media_id: uid(), name: f.name || 'clip', type: f.type || '',
+      size: f.size, is_video: isVid, too_large: true,
+    };
+    if (errText) { doc.error = errText; }
+    hand(input, makeCarrier(doc));
+  }
+
   function probeDuration(file) {
     return new Promise(function (resolve) {
       var url = URL.createObjectURL(file);
@@ -413,21 +438,31 @@
     window.__qcapSourceIsVideo = isVid;
     window.__qcapStartRawUpload = null;
 
-    if (f.size > maxBytes()) {
-      window.__qcapSource = null;
-      note('Max ' + fmtSize(maxBytes()), true);
-      hand(input, makeCarrier({
-        media_id: uid(), name: f.name || 'clip', type: f.type || '',
-        size: f.size, is_video: isVid, too_large: true,
-      }));
-      return;
-    }
+    whenLocalChecked(isVid, function (localCapable) {
+      if (seq !== pickSeq) { return; }
+      var extractable = (isVid || isAudio(f))
+        && f.size >= MIN_PROXY_BYTES
+        && !!window.QcapProxy;
+      // A big video the browser can render locally only uploads its extracted
+      // soundtrack (a few MB), so its raw size must not hit the server upload
+      // cap. Audio files and videos without local rendering still stream raw.
+      var rawStaysLocal = isVid && localCapable && extractable;
+      if (!rawStaysLocal && f.size > maxBytes()) {
+        oversized(input, f, isVid);
+        return;
+      }
 
-    note('Uploading…');
+      note('Uploading…');
 
-    engineAvailable().then(async function (ok) {
+      return engineAvailable().then(async function (ok) {
       if (seq !== pickSeq) { return; }
       if (!ok) {
+        if (f.size > maxBytes()) {
+          // No engine: the legacy Streamlit path enforces the same cap in
+          // the app, so refuse here instead of handing over a huge clip.
+          oversized(input, f, isVid);
+          return;
+        }
         // Plain local dev (no proxy in front): the only path that works is
         // Streamlit's own uploader, exactly as before.
         note('Standard upload', true);
@@ -437,9 +472,6 @@
       }
 
       var rawExt = extOf(f.name) || (isVid ? '.mp4' : '.mp3');
-      var extractable = (isVid || isAudio(f))
-        && f.size >= MIN_PROXY_BYTES
-        && window.QcapProxy;
       var key = savedKey(f);
       var saved = loadSaved(key);
       if (saved && (saved.total !== f.size || saved.ext !== rawExt)) { saved = null; }
@@ -454,7 +486,7 @@
       persist();
 
       var carrierHanded = false;
-      var localFlag = false;
+      var localFlag = !!(isVid && localCapable);
       function deliverCarrier(alignId) {
         if (seq !== pickSeq || carrierHanded) { return; }
         carrierHanded = true;
@@ -470,18 +502,6 @@
       // Local burn-in: when the browser has WebCodecs, the picture never has
       // to leave this computer — only the tiny soundtrack goes to the engine
       // (captions), and frontend/local_render.js burns the MP4 in place.
-      async function checkLocal() {
-        if (!isVid) { return false; }
-        var LR = window.QcapLocalRender;
-        if (!LR || typeof LR.check !== 'function') { return false; }
-        try {
-          return !!(await LR.check());
-        } catch (e) { return false; }
-      }
-
-      localFlag = await checkLocal();
-      if (seq !== pickSeq) { return; }
-
       var raw = {
         id: rawId, ext: rawExt, pos: 0, paused: false, running: false,
         done: false, failed: false, small: extractable && !savedAudio, waiters: [],
@@ -521,7 +541,10 @@
           }
         } catch (e) {
           raw.failed = true;
-          if (seq === pickSeq) { note('Upload failed — pick again', true); }
+          if (seq === pickSeq) {
+            var tooBig = /server limit/.test(String((e && e.message) || ''));
+            note(tooBig ? 'Too large for server render' : 'Upload failed — pick again', true);
+          }
         }
         raw.running = false;
         var ws = raw.waiters;
@@ -636,11 +659,22 @@
           if (!localFlag) { rawGo(); }
         }).catch(function () {
           if (seq !== pickSeq) { return; }
+          if (f.size > maxBytes()) {
+            // The picture stayed local and the raw upload would exceed the
+            // server cap — refuse instead of streaming it anyway.
+            raw.failed = true;
+            carrierHanded = true;
+            oversized(input, f, isVid,
+              'Could not read the audio from this clip.',
+              'Could not extract the audio in the browser — the clip may be too long.');
+            return;
+          }
           note('Using the file', true);
           localFlag = false;
           deliverCarrier(raw.id);
           rawGo();
         });
+      });
       });
     });
   }, true);

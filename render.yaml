@@ -53,9 +53,11 @@ services:
       # child instead of assuming an externally-reachable API.
       - key: SPACE_ID
         value: "1"
-      # Refuse oversized input before decoding (Render memory safety).
+      # Raw-upload cap for audio / server-rendered video (browser-rendered
+      # video never uploads its picture). Matches the app default and the
+      # Streamlit uploader limit in .streamlit/config.toml.
       - key: QCAP_MAX_MB
-        value: "100"
+        value: "400"
       - key: QCAP_MAX_MINUTES
         value: "30"
       # Cap on the base64 preview inlined into the player.
