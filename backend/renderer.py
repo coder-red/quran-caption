@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import threading
 from backend.config import FFMPEG_PATH, TEMP_DIR
+from backend.ffmpeg_budget import cpu_quota, input_thread_caps
 
 FONT_FILES = {
     "Segoe UI": ("segoeui.ttf", "segoeuib.ttf"),
@@ -37,6 +38,10 @@ DEFAULT_STYLES = {
 
 _encoder_lock = threading.Lock()
 _cached_encoder = None
+# One server-side FFmpeg render at a time: two concurrent renders on the
+# 512MB host sum their frame buffers (and share 0.1 CPU) even with the
+# decoder thread caps; jobs queue here instead of OOM-killing the host.
+_render_gate = threading.Lock()
 
 
 def write_srt_file(srt_content: str, output_path: str):
@@ -407,24 +412,9 @@ def _cpu_quota() -> float:
 
     The free deploy host reports many host cores but allows 0.1 CPU, so
     os.cpu_count() is useless there — the quota decides whether hardware
-    encoders can exist and how expensive x264 may be."""
-    try:
-        with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as f:  # cgroup v2
-            quota, period = f.read().split()[:2]
-        if quota != "max":
-            return float(quota) / float(period)
-    except (OSError, ValueError):
-        pass
-    try:  # cgroup v1
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", encoding="utf-8") as f:
-            quota = int(f.read().strip())
-        with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="utf-8") as f:
-            period = int(f.read().strip())
-        if quota > 0 and period > 0:
-            return quota / period
-    except (OSError, ValueError):
-        pass
-    return float(os.cpu_count() or 1)
+    encoders can exist, how expensive x264 may be, and how many FFmpeg
+    decoder threads may be spawned (backend/ffmpeg_budget.py)."""
+    return cpu_quota()
 
 
 def detect_encoder() -> str:
@@ -594,6 +584,10 @@ def render_captions(
     cmd = [
         FFMPEG_PATH,
         "-hide_banner", "-nostats",
+        # Cap decoder + filter threads BEFORE `-i`: with no cap FFmpeg sizes
+        # them from the host's core count (not the cgroup quota), allocating
+        # dozens of full-resolution frame buffers -> OOM on the 512MB host.
+        *input_thread_caps(_cpu_quota()),
         "-i", video_path,
         "-vf", vfilter,
         *encoder_args,
@@ -603,35 +597,37 @@ def render_captions(
         out_path,
     ]
 
-    proc = subprocess.Popen(
-        # stderr into stdout: reading only one pipe while FFmpeg fills the
-        # other deadlocks the render once a pipe buffer is full.
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        encoding="utf-8", errors="replace",
-        # Keep the web server responsive on a fractional-core host.
-        preexec_fn=(lambda: os.nice(10)) if hasattr(os, "nice") else None,
-    )
-
-    assert proc.stdout is not None
     tail: list[str] = []
-    for line in proc.stdout:
-        line = line.strip()
-        if line.startswith("out_time_ms="):
-            try:
-                # Despite the name, FFmpeg reports microseconds here.
-                us = int(line.split("=", 1)[1])
-                if progress_cb and total > 0:
-                    progress_cb(min(99, us / (total * 1_000_000) * 100))
-            except (ValueError, ZeroDivisionError):
-                pass
-        elif line:
-            tail.append(line)
-            if len(tail) > 200:
-                del tail[:100]
+    with _render_gate:
+        proc = subprocess.Popen(
+            # stderr into stdout: reading only one pipe while FFmpeg fills the
+            # other deadlocks the render once a pipe buffer is full.
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace",
+            # Keep the web server responsive on a fractional-core host.
+            preexec_fn=(lambda: os.nice(10)) if hasattr(os, "nice") else None,
+        )
 
-    proc.wait()
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("out_time_ms="):
+                try:
+                    # Despite the name, FFmpeg reports microseconds here.
+                    us = int(line.split("=", 1)[1])
+                    if progress_cb and total > 0:
+                        progress_cb(min(99, us / (total * 1_000_000) * 100))
+                except (ValueError, ZeroDivisionError):
+                    pass
+            elif line:
+                tail.append(line)
+                if len(tail) > 200:
+                    del tail[:100]
 
-    if proc.returncode != 0:
+        proc.wait()
+        returncode = proc.returncode
+
+    if returncode != 0:
         raise RuntimeError(f"FFmpeg error: " + "\n".join(tail)[-3000:])
 
     return out_path
@@ -665,6 +661,7 @@ def render_preview(
         FFMPEG_PATH,
         "-hide_banner", "-loglevel", "error", "-y",
         "-copyts",
+        *input_thread_caps(_cpu_quota()),
         "-ss", f"{frame_time:.2f}",
         "-i", video_path,
         "-vf", f"{vfilter},scale=640:-1",

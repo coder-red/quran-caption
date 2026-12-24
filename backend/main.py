@@ -24,6 +24,7 @@ from backend.detector import SurahDetector
 from backend.renderer import render_captions, render_preview, DEFAULT_STYLES
 from backend.config import TEMP_DIR, CONFIDENCE_THRESHOLD, FFMPEG_PATH, QUD_FALLBACK
 from backend.audio_util import ensure_16k_mono
+from backend.ffmpeg_budget import cpu_quota, input_thread_caps, thread_budget
 
 # Caption-level match gate (lower than CONFIDENCE_THRESHOLD): disjoint rough
 # matches (e.g. a slightly misheard Fatihah opening at 0.84) are real and
@@ -378,7 +379,10 @@ def _align_impl(
         audio_full = None
         try:
             # Reused by POST /media/{id}/sync so the inspector does not pay
-            # for a second VAD pass over the same file.
+            # for a second VAD pass over the same file. Bounded: the map used
+            # to grow without limit for the life of the process.
+            if len(_VAD_RUNS_CACHE) >= _VAD_CACHE_MAX:
+                _VAD_RUNS_CACHE.clear()
             _VAD_RUNS_CACHE[_cache_key(media_path or audio_path)] = list(raw_segs)
         except Exception:
             pass
@@ -1335,15 +1339,23 @@ def media_preview(media_id: str):
         # streams start at zero in the preview, so the audio-derived caption
         # timestamps line up with what the browser plays frame-for-frame.
         cmd = [
-            FFMPEG_PATH, "-y", "-i", path,
+            FFMPEG_PATH, "-y",
+            # Decoder/filter threads follow the container quota, not the
+            # host core count (see backend/ffmpeg_budget.py).
+            *input_thread_caps(cpu_quota()),
+            "-i", path,
             "-vf", "scale=320:-2", "-r", "24",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "32",
+            "-threads", str(thread_budget()),
             "-c:a", "aac", "-b:a", "32k", "-ac", "1",
             "-avoid_negative_ts", "make_zero",
             "-movflags", "+faststart", out,
         ]
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=1200)
+            r = subprocess.run(
+                cmd, capture_output=True, timeout=1200,
+                preexec_fn=(lambda: os.nice(10)) if hasattr(os, "nice") else None,
+            )
         except Exception:
             r = None
         if r is None or r.returncode != 0 or not os.path.exists(out):
@@ -1357,9 +1369,10 @@ def media_preview(media_id: str):
 # are reused (so opening the inspector right after aligning is instant), and
 # the computed layers are cached per (media, mtime, resolution).
 _VAD_RUNS_CACHE: dict[tuple[str, float], list] = {}
+_VAD_CACHE_MAX = 16
 _SYNC_LAYERS_CACHE: dict[tuple, dict] = {}
 _SYNC_CACHE_LOCK = threading.Lock()
-_SYNC_CACHE_MAX = 8
+_SYNC_CACHE_MAX = 4
 
 
 def _cache_key(path: str) -> tuple[str, float]:
@@ -1703,9 +1716,30 @@ async def health():
         backend = "unknown"
     from backend.config import ASR_BACKEND
 
+    # Thread budget / RSS diagnostics: the free host allows 0.1 CPU while the
+    # kernel reports many host cores, and FFmpeg sizes decoder pools from the
+    # host count unless capped (backend/ffmpeg_budget.py). Seeing what the
+    # container actually reports makes an OOM report diagnosable from outside.
+    try:
+        quota = float(cpu_quota())
+        threads = int(thread_budget(quota))
+    except Exception:
+        quota, threads = 0.0, 0
+    rss_mb = None
+    try:
+        with open("/proc/self/statm", encoding="utf-8") as f:
+            pages = int(f.read().split()[1])
+        rss_mb = round(pages * os.sysconf("SC_PAGE_SIZE") / 1048576, 1)
+    except Exception:
+        pass
+
     return {
         "status": "ok",
         "asr_backend": ASR_BACKEND,
         "vad_backend": backend,
         "vad_ok": backend != "energy",
+        "cpu_count": os.cpu_count(),
+        "cpu_quota": round(quota, 3),
+        "ffmpeg_threads": threads,
+        "rss_mb": rss_mb,
     }

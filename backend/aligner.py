@@ -272,8 +272,11 @@ class ASREngine:
         fd, out_path = tempfile.mkstemp(suffix=".wav")
         os.close(fd)
 
+        from backend.ffmpeg_budget import input_thread_caps
+
         cmd = [
             FFMPEG_PATH,
+            *input_thread_caps(),
             "-i", video_path,
             "-vn",
             "-acodec", "pcm_s16le",

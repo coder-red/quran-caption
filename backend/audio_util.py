@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 
 from backend.config import FFMPEG_PATH, TEMP_DIR
+from backend.ffmpeg_budget import input_thread_caps
 
 SAMPLE_RATE = 16000
 
@@ -65,7 +66,7 @@ def ensure_16k_mono(path: str, tmp_dir: str | None = None) -> tuple[str, bool]:
     try:
         r = subprocess.run(
             [
-                FFMPEG_PATH, "-y", "-i", path,
+                FFMPEG_PATH, "-y", *input_thread_caps(), "-i", path, "-vn",
                 "-ac", "1", "-ar", str(SAMPLE_RATE),
                 "-acodec", "pcm_s16le", out,
             ],
@@ -104,7 +105,7 @@ def extract_audio(video_path: str, sr: int = SAMPLE_RATE,
     fd, out_path = tempfile.mkstemp(suffix=".wav", dir=out_dir)
     os.close(fd)
     cmd = [
-        FFMPEG_PATH, "-i", video_path, "-vn",
+        FFMPEG_PATH, *input_thread_caps(), "-i", video_path, "-vn",
         "-acodec", "pcm_s16le", "-ar", str(sr), "-ac", "1", "-y", out_path,
     ]
     result = subprocess.run(cmd, capture_output=True)

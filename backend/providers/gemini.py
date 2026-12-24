@@ -136,10 +136,12 @@ class GeminiProvider(ASRProvider):
         os.makedirs(TEMP_DIR, exist_ok=True)
         fd, out = tempfile.mkstemp(suffix=".wav", dir=TEMP_DIR)
         os.close(fd)
+        from backend.ffmpeg_budget import input_thread_caps
+
         r = subprocess.run(
             [
-                FFMPEG_PATH, "-y", "-i", audio_path,
-                "-ac", "1", "-ar", str(SAMPLE_RATE),
+                FFMPEG_PATH, "-y", *input_thread_caps(), "-i", audio_path,
+                "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
                 "-acodec", "pcm_s16le", out,
             ],
             capture_output=True,
