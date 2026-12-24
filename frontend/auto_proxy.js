@@ -42,6 +42,11 @@
   // ~300 MB, past which mobile browsers start to die.
   var MAX_PROXY_SECONDS = 2400;
   var CHUNK_BYTES = 16 * 1024 * 1024;
+  // Without the engine routes the picked file goes through Streamlit's own
+  // uploader, which buffers the entire body in the caption process's RAM.
+  // On the 512MB free host that is exactly the OOM crash, so only small
+  // clips may use that legacy path (plain local dev keeps working).
+  var LEGACY_MAX_BYTES = 8 * 1024 * 1024;
   // While the soundtrack is being extracted, raw slices are kept short so
   // the soundtrack can preempt the picture within a couple of seconds.
   var PREEMPT_SECONDS = 2;
@@ -457,14 +462,16 @@
       return engineAvailable().then(async function (ok) {
       if (seq !== pickSeq) { return; }
       if (!ok) {
-        if (f.size > maxBytes()) {
-          // No engine: the legacy Streamlit path enforces the same cap in
-          // the app, so refuse here instead of handing over a huge clip.
-          oversized(input, f, isVid);
+        // No engine route: the only fallback is Streamlit's own uploader,
+        // which buffers the whole file in RAM. Refuse big clips with a
+        // clear message instead of OOM-killing the host; small clips still
+        // go through in plain local dev.
+        if (f.size > Math.min(maxBytes(), LEGACY_MAX_BYTES)) {
+          oversized(input, f, isVid,
+            'Upload service unavailable — try again in a moment.',
+            'Upload service unavailable — this clip is too large for the fallback uploader. Try again in a moment.');
           return;
         }
-        // Plain local dev (no proxy in front): the only path that works is
-        // Streamlit's own uploader, exactly as before.
         note('Standard upload', true);
         window.__qcapSource = f;
         hand(input, f);

@@ -17,7 +17,9 @@ import soundfile as sf
 
 from backend.config import FFMPEG_PATH, TEMP_DIR, GROQ_API_KEY, GROQ_MODEL
 from backend.audio_util import ensure_16k_mono
-from backend.providers.base import ASRProvider, clean_arabic_word, is_transient_error
+from backend.providers.base import (
+    ASRProvider, clean_arabic_word, is_transient_error, load_audio_for_slices,
+)
 
 try:
     from groq import Groq, RateLimitError
@@ -71,9 +73,7 @@ class GroqProvider(ASRProvider):
         arbitrary time mark. Both default to slices (legacy behavior)."""
         wav_path, _owned = self._ensure_16k_mono(audio_path)
         try:
-            audio, sr = sf.read(wav_path, dtype="float32")
-            if audio.ndim > 1:
-                audio = audio.mean(axis=1)
+            audio, sr = load_audio_for_slices(wav_path, SAMPLE_RATE)
             if sr != SAMPLE_RATE:
                 audio = np.interp(
                     np.arange(len(audio) * SAMPLE_RATE / sr) * sr / SAMPLE_RATE,

@@ -94,9 +94,9 @@ class GeminiProvider(ASRProvider):
                    on_retry: Optional[callable] = None) -> dict:
         wav_path = self._ensure_16k_mono(audio_path)
         try:
-            audio, sr = sf.read(wav_path, dtype="float32")
-            if audio.ndim > 1:
-                audio = audio.mean(axis=1)
+            from backend.providers.base import load_audio_for_slices
+
+            audio, sr = load_audio_for_slices(wav_path, SAMPLE_RATE)
             if sr != SAMPLE_RATE:
                 audio = np.interp(
                     np.arange(len(audio) * SAMPLE_RATE / sr) * sr / SAMPLE_RATE,

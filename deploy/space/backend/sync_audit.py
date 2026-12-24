@@ -313,6 +313,51 @@ def audio_layers(audio: np.ndarray, sr: int,
     }
 
 
+def audio_layers_from_file(path: str, sr: int = 16000,
+                           max_points: int = 20000, hop_s: float = PROB_HOP,
+                           speech_runs=None) -> dict | None:
+    """Streaming audio_layers() over a 16 kHz WAV file (ONNX VAD host).
+
+    Never decodes the whole file: the Silero probability curve is fed in
+    blocks and the RMS envelope is computed block-by-block, so opening the
+    sync inspector on a long clip costs a few MB instead of multiplying the
+    decoded audio into float64 temporaries (which OOM-killed the 512MB
+    host). Returns None when the streaming path is unavailable (ONNX missing
+    or unreadable/non-16k file, or segments requested while torch VAD is
+    preferred) — the caller then falls back to the in-memory path."""
+    from backend.vad import rms_frames_from_file, stream_vad_file, vad_backend
+
+    res = stream_vad_file(path, sr, hop_s=hop_s,
+                          want_segments=speech_runs is None)
+    if res is None:
+        return None
+    rms = rms_frames_from_file(path, sr, PEAK_HOP)
+    if rms is None:
+        return None
+    curve = res["curve"]
+    dur = round(int(res["n_samples"]) / sr, 3) if sr else 0.0
+    raw = (list(speech_runs) if speech_runs is not None
+           else list(res.get("segments") or []))
+    sil = silence_runs_from_segments(raw, min_silence=SILENCE_MIN)
+
+    n_out = max(200, min(int(max_points), int(dur / hop_s) or 1))
+    eff_hop = round(dur / n_out, 4) if dur > 0 and n_out else hop_s
+
+    peaks, peak_ref = peaks_payload(rms, n_out)
+    probs = probs_payload(curve, n_out)
+    return {
+        "duration": dur,
+        "hop": eff_hop,
+        "peaks": peaks,
+        "probs": probs,
+        "peak_ref": round(peak_ref, 5),
+        "curve_backend": "onnx",
+        "vad_backend": vad_backend(),
+        "speech": [[round(s, 3), round(e, 3)] for s, e in raw],
+        "silence": [[round(s, 3), round(e, 3)] for s, e in sil],
+    }
+
+
 def analyze(audio: np.ndarray, sr: int, segments, words=None,
             max_points: int = 20000, hop_s: float = PROB_HOP,
             layers: dict | None = None) -> dict:

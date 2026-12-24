@@ -46,8 +46,14 @@ def client(monkeypatch):
         return FakeResp(404, {"detail": "nope"})
 
     def fake_post(url, data=None, headers=None, timeout=0, **kw):
-        calls.append(("POST", url, len(data or b"")))
-        return FakeResp(200, {"received": len(data or b""), "complete": False})
+        if isinstance(data, (bytes, bytearray)):
+            n = len(data)
+        else:
+            parts = list(data or [])
+            n = sum(len(p) for p in parts)
+            calls.append(("STREAMED", len(parts), max((len(p) for p in parts), default=0)))
+        calls.append(("POST", url, n))
+        return FakeResp(200, {"received": n, "complete": False})
 
     monkeypatch.setattr(embedded_engine.requests, "get", fake_get)
     monkeypatch.setattr(embedded_engine.requests, "post", fake_post)
@@ -74,6 +80,33 @@ class TestEmbeddedRoutes:
         assert r.json()["received"] == 8
         assert ("POST", embedded_engine.ENGINE_URL +
                 "/media/abc123/upload?offset=8&total=20&ext=.mp4", 8) in client.calls
+
+    def test_upload_streams_the_body_in_small_pieces(self, client):
+        # A big slice must cross the proxy in bounded chunks (the engine
+        # writes them to disk as they arrive), never as one buffered body.
+        payload = b"x" * (1 << 20)  # 1MB
+        r = client.post("/engine/media/abc123/upload?offset=0&total=1048576&ext=.mp4",
+                        content=payload)
+        assert r.status_code == 200
+        assert r.json()["received"] == len(payload)
+        streamed = [c for c in client.calls if c[0] == "STREAMED"]
+        assert len(streamed) == 1
+        _, n_parts, biggest = streamed[0]
+        assert n_parts > 1 and biggest <= embedded_engine._STREAM_CHUNK
+
+    def test_upload_survives_engine_failure_mid_stream(self, monkeypatch):
+        # If the engine is unreachable the handler must still drain/abort
+        # immediately with a 502 instead of deadlocking on a full queue.
+        def boom(*a, **kw):
+            raise RuntimeError("connection refused")
+
+        monkeypatch.setattr(embedded_engine.requests, "post", boom)
+        app = Starlette(routes=[Route("/engine/media/{media_id}/upload",
+                                     embedded_engine._upload, methods=["POST"])])
+        c = TestClient(app, raise_server_exceptions=False)
+        r = c.post("/engine/media/abc123/upload?offset=0&total=1048576&ext=.mp4",
+                   content=b"x" * (1 << 20))
+        assert r.status_code == 502
 
     def test_upload_rejects_bad_id_without_hitting_engine(self, client):
         r = client.post("/engine/media/bad%20id/upload?offset=0&total=8&ext=.mp4",

@@ -150,17 +150,91 @@ def _bucket_max(probs: list[float], sr: int, hop_s: float) -> np.ndarray:
 def rms_frames(
     audio: np.ndarray, sr: int = 16000, hop_s: float = 0.03
 ) -> np.ndarray:
-    """RMS amplitude per hop (cumsum, one pass — cheap on hour-long clips)."""
-    x = np.asarray(audio, dtype=np.float64).ravel()
+    """RMS amplitude per hop, computed in bounded blocks.
+
+    The old cumsum built three full-length float64 temporaries (cast copy,
+    x*x, cumsum) — on a 30-minute clip that is ~3x the decoded audio on top
+    of it, and with the Streamlit process beside it OOM-killed the 512MB
+    free host whenever the sync inspector opened. Per-hop means are
+    mathematically identical, and temporaries stay under ~2MB."""
+    arr = np.asarray(audio)
+    if arr.ndim != 1:
+        arr = arr.ravel()
+    size = arr.size
     hop = max(1, int(round(hop_s * sr)))
-    if x.size == 0:
+    if size == 0:
         return np.zeros(0, dtype=np.float32)
-    n = int(np.ceil(x.size / hop))
-    edges = np.minimum(np.arange(n + 1, dtype=np.int64) * hop, x.size)
-    c = np.concatenate([[0.0], np.cumsum(x * x)])
-    total = c[edges[1:]] - c[edges[:-1]]
-    return np.sqrt(total / np.maximum(1, edges[1:] - edges[:-1])).astype(
-        np.float32)
+    n = int(np.ceil(size / hop))
+    out = np.empty(n, dtype=np.float32)
+    block_hops = max(1, (1 << 20) // hop)
+    for h0 in range(0, n, block_hops):
+        h1 = min(n, h0 + block_hops)
+        lo = h0 * hop
+        hi = min(h1 * hop, size)
+        blk = np.asarray(arr[lo:hi], dtype=np.float64)
+        blk = blk * blk
+        full = blk.size // hop
+        if full:
+            sums = blk[: full * hop].reshape(full, hop).sum(axis=1)
+            out[h0:h0 + full] = np.sqrt(sums / hop).astype(np.float32)
+        rem = blk.size - full * hop
+        if rem:
+            s = float(blk[full * hop:].sum())
+            out[h0 + full] = np.float32(np.sqrt(s / rem))
+    return out
+
+
+_BLOCK_SAMPLES = 1 << 20  # ~62 s at 16 kHz; 4MB float32
+
+
+def iter_audio_blocks(path: str, sr: int = 16000,
+                      block_samples: int = _BLOCK_SAMPLES):
+    """Yield float32 mono blocks from a WAV file without loading it whole.
+
+    Multi-channel files are averaged per block (same as sf.read(...).mean
+    (axis=1)); a different sample rate raises ValueError so callers can fall
+    back to the in-memory path."""
+    import soundfile as sf
+
+    with sf.SoundFile(path) as f:
+        if int(f.samplerate) != int(sr):
+            raise ValueError(f"sample rate {f.samplerate} != {sr}")
+        multi = int(f.channels) > 1
+        while True:
+            data = f.read(int(block_samples), dtype="float32", always_2d=True)
+            if data.shape[0] == 0:
+                break
+            if multi:
+                yield np.ascontiguousarray(data.mean(axis=1), dtype=np.float32)
+            else:
+                yield np.ascontiguousarray(data[:, 0], dtype=np.float32)
+
+
+def rms_frames_from_file(
+    path: str, sr: int = 16000, hop_s: float = 0.03
+) -> np.ndarray | None:
+    """Streaming rms_frames() over a 16 kHz WAV file (None on error)."""
+    hop = max(1, int(round(hop_s * sr)))
+    block = max(hop, ((1 << 20) // hop) * hop)  # hop-aligned blocks
+    try:
+        parts = []
+        for x in iter_audio_blocks(path, sr, block_samples=block):
+            blk = np.asarray(x, dtype=np.float64)
+            blk = blk * blk
+            full = blk.size // hop
+            if full:
+                sums = blk[: full * hop].reshape(full, hop).sum(axis=1)
+                parts.append(np.sqrt(sums / hop).astype(np.float32))
+            rem = blk.size - full * hop
+            if rem:
+                parts.append(np.array(
+                    [np.float32(np.sqrt(float(blk[full * hop:].sum()) / rem))],
+                    dtype=np.float32))
+    except Exception:
+        return None
+    if not parts:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(parts)
 
 
 def _onnx_session():
@@ -190,6 +264,84 @@ def _onnx_session():
 _WIN = 512
 
 
+class _OnnxProbStream:
+    """Incremental Silero ONNX inference over arbitrary audio blocks.
+
+    Feeds the model exactly like OnnxWrapper.audio_forward (512-sample
+    windows, 64-sample carried context, carried RNN state). Feeding a file
+    in blocks produces bit-identical probabilities to feeding the whole
+    array, without ever holding the whole decoded clip in RAM."""
+
+    def __init__(self, sr: int = 16000):
+        self.sr = int(sr)
+        self._session = None
+        self._np = None
+        if self.sr != 16000:
+            return
+        session = _onnx_session()
+        if session is None:
+            return
+        import numpy as _np
+
+        self._np = _np
+        self._session = session
+        self._state = _np.zeros((2, 1, 128), dtype=_np.float32)
+        self._context = _np.zeros(64, dtype=_np.float32)
+        self._buf = _np.zeros(0, dtype=_np.float32)
+        self._sr_arr = _np.array(self.sr, dtype=_np.int64)
+        self._windows = 0
+        self._finished = False
+        self.probs: list[float] = []
+
+    def available(self) -> bool:
+        return self._session is not None
+
+    def _run_window(self, chunk) -> None:
+        np = self._np
+        inp = np.concatenate([self._context, chunk])[None, :]
+        out, state = self._session.run(None, {
+            "input": inp, "state": self._state, "sr": self._sr_arr})
+        self._state = state
+        self._context = inp[0, -64:]
+        self.probs.append(float(out.ravel()[0]))
+        self._windows += 1
+
+    def feed(self, block) -> None:
+        if self._session is None:
+            return
+        np = self._np
+        x = np.ascontiguousarray(block, dtype=np.float32).ravel()
+        if x.size == 0:
+            return
+        if self._buf.size:
+            x = np.concatenate([self._buf, x])
+        n = x.size
+        off = 0
+        while n - off >= _WIN:
+            self._run_window(x[off:off + _WIN])
+            off += _WIN
+        if off < n:
+            self._buf = x[off:].copy()
+        else:
+            self._buf = np.zeros(0, dtype=np.float32)
+
+    def finish(self) -> list[float] | None:
+        if self._session is None:
+            return None
+        if not self._finished:
+            self._finished = True
+            np = self._np
+            # Mirrors the array loop: a short final window is zero-padded,
+            # and an empty input still yields one zero window.
+            if self._buf.size or self._windows == 0:
+                chunk = self._buf
+                if chunk.size < _WIN:
+                    chunk = np.pad(chunk, (0, _WIN - chunk.size))
+                self._run_window(chunk)
+                self._buf = np.zeros(0, dtype=np.float32)
+        return self.probs
+
+
 def _onnx_probs(audio: np.ndarray, sr: int = 16000) -> list[float] | None:
     """Raw Silero speech probability per 512-sample window (32ms at 16k).
 
@@ -197,33 +349,74 @@ def _onnx_probs(audio: np.ndarray, sr: int = 16000) -> list[float] | None:
     windows, 64-sample carried context, carried RNN state). The segment
     builder and the sync inspector share this so the curve the user sees is
     literally the signal the pause decisions were made from."""
-    if sr != 16000:
-        return None
-    session = _onnx_session()
-    if session is None:
+    stream = _OnnxProbStream(sr)
+    if not stream.available():
         return None
     try:
         import numpy as _np
-
-        WIN, CTX = _WIN, 64
         x = _np.ascontiguousarray(audio, dtype=_np.float32).ravel()
-        n = len(x)
-        state = _np.zeros((2, 1, 128), dtype=_np.float32)
-        context = _np.zeros(CTX, dtype=_np.float32)
-        sr_arr = _np.array(sr, dtype=_np.int64)
-        probs: list[float] = []
-        for start in range(0, max(n, 1), WIN):
-            chunk = x[start:start + WIN]
-            if len(chunk) < WIN:
-                chunk = _np.pad(chunk, (0, WIN - len(chunk)))
-            inp = _np.concatenate([context, chunk])[None, :]
-            out, state = session.run(None, {
-                "input": inp, "state": state, "sr": sr_arr})
-            probs.append(float(out.ravel()[0]))
-            context = inp[0, -CTX:]
-        return probs
+        stream.feed(x)
+        return stream.finish()
     except Exception:
         return None
+
+
+def _onnx_probs_from_file(path: str, sr: int = 16000):
+    """Streamed `_onnx_probs` from a 16k WAV file -> (probs, n_samples) | None."""
+    if sr != 16000:
+        return None
+    stream = _OnnxProbStream(sr)
+    if not stream.available():
+        return None
+    try:
+        n = 0
+        for block in iter_audio_blocks(path, sr):
+            n += int(block.size)
+            stream.feed(block)
+        probs = stream.finish()
+        if probs is None:
+            return None
+        return probs, n
+    except Exception:
+        return None
+
+
+def stream_vad_file(
+    path: str, sr: int = 16000, threshold: float = 0.5,
+    hop_s: float = 0.05, want_segments: bool = True,
+) -> dict | None:
+    """Memory-bounded ONNX VAD over a 16 kHz WAV file.
+
+    Returns {"curve": bucket-maxed speech probs, "n_samples": n} plus
+    "segments" when want_segments is True. Returns None when the caller
+    should use the in-memory functions instead: non-16k input, ONNX
+    unavailable/unreadable, or (for segments) torch Silero is preferred so
+    the host's primary VAD backend stays exactly what it was. The speech
+    curve is diagnostic and deliberately ONNX-only, matching speech_probs().
+    """
+    if sr != 16000:
+        return None
+    if want_segments and _silero_available():
+        return None
+    res = _onnx_probs_from_file(path, sr)
+    if res is None:
+        return None
+    probs, n = res
+    out = {"curve": _bucket_max(probs, sr, hop_s), "n_samples": n}
+    if want_segments:
+        out["segments"] = _tstamps_from_probs(probs, n, sr, threshold)
+    return out
+
+
+def get_speech_segments_from_file(
+    path: str, sr: int = 16000, threshold: float = 0.5
+) -> list[tuple[float, float]] | None:
+    """Streaming get_speech_segments() for a 16k WAV on the ONNX backend.
+    None means use the in-memory path (same conditions as stream_vad_file)."""
+    res = stream_vad_file(path, sr, threshold=threshold, want_segments=True)
+    if res is None:
+        return None
+    return res["segments"]
 
 
 def _onnx_segments(
@@ -310,6 +503,20 @@ def _tstamps_from_probs(
     return [(s["start"] / sr, s["end"] / sr) for s in speeches]
 
 
+def _frame_rms(audio: np.ndarray, frame: int, n: int) -> np.ndarray:
+    """RMS per contiguous `frame`-sample block, in bounded chunks (no full
+    squared copy of the clip). Matches np.mean(audio[:n*frame].reshape(-1,
+    frame)**2, axis=1)."""
+    out = np.empty(n, dtype=np.float32)
+    block = max(1, (1 << 20) // frame)
+    for f0 in range(0, n, block):
+        f1 = min(n, f0 + block)
+        seg = np.asarray(audio[f0 * frame:f1 * frame], dtype=np.float32)
+        seg = (seg * seg).reshape(f1 - f0, frame)
+        out[f0:f1] = np.sqrt(seg.mean(axis=1))
+    return out
+
+
 def _energy_segments(
     audio: np.ndarray, sr: int, hop_s: float = 0.03
 ) -> list[tuple[float, float]]:
@@ -321,7 +528,7 @@ def _energy_segments(
     n = len(audio) // frame
     if n == 0:
         return []
-    rms = np.sqrt(np.mean(audio[: n * frame].reshape(-1, frame) ** 2, axis=1))
+    rms = _frame_rms(audio, frame, n)
     peak = float(rms.max())
     if peak <= 0:
         return []
@@ -431,7 +638,7 @@ def _energy_speech_edges(
     n = len(audio) // frame
     if n == 0:
         return []
-    rms = np.sqrt(np.mean(audio[: n * frame].reshape(-1, frame) ** 2, axis=1))
+    rms = _frame_rms(audio, frame, n)
     thr = max(0.001, 0.04 * float(rms.max()))
     voiced = rms > thr
     edges = []

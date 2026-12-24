@@ -7,9 +7,12 @@ textColor = "#E6EAF2"
 
 [server]
 fileWatcherType = "none"
-# Must cover the app's 400MB cap (Streamlit defaults to 200MB, which
-# would reject large recitations before our own check runs).
-maxUploadSize = 400
+# Streamlit's uploader buffers the whole body in the app process's RAM, so
+# only the small .qcap carrier (and small legacy local-dev files) go through
+# it. Real clips stream straight to the engine via /engine/media/* and are
+# bounded by QCAP_MAX_MB there. Keep this low: a 400MB limit here let an
+# accidental/legacy raw pick OOM the 512MB host.
+maxUploadSize = 16
 # Serves ./static at /app/static/ with HTTP range support, so the deployed
 # browser streams the user's video from disk instead of the app inlining a
 # base64 transcode (which OOM-killed the 512MB host during large uploads).

@@ -441,6 +441,8 @@ EXTRACTION_FAILURE_DRIVE = textwrap.dedent("""
 """)
 
 ENGINE_DOWN_DRIVE = textwrap.dedent("""
+    // A big clip must NOT be handed to Streamlit's uploader when the engine is
+    // down: Streamlit buffers the whole body in the 512MB host's RAM (OOM).
     function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
     var MAIN = __input();
     MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
@@ -451,10 +453,44 @@ ENGINE_DOWN_DRIVE = textwrap.dedent("""
     };
     __changeHandler({ target: MAIN, stopPropagation: function () {},
                       stopImmediatePropagation: function () {} });
-    waitFor(function () { return __fetchCalls.length >= 1 && MAIN.files[0]; }, function () {
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
       var handed = MAIN.files && MAIN.files[0];
-      assert(handed && handed.name === 'recitation.mp4',
-             'with no engine the ORIGINAL file goes through Streamlit');
+      assert(handed && handed.name === 'caption_carrier.qcap',
+             'big clip with no engine must be refused via carrier, not handed to Streamlit');
+      handed.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.too_large === true, 'refusal carrier must be flagged too_large');
+        assert(/unavailable/i.test(doc.error || ''),
+               'carrier carries a clear error, got ' + doc.error);
+        var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+        assert(uploads.length === 0, 'no bytes may stream when the engine is down');
+        console.log(JSON.stringify({ ok: true, refused: true }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
+    });
+""")
+
+SMALL_ENGINE_DOWN_DRIVE = textwrap.dedent("""
+    // Small files still work through Streamlit's uploader in plain local dev.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('small.mp4', 'video/mp4', 3000000)];
+    window.__qcapEnginePingRetries = 0;
+    __fetchBehavior = function (url) {
+      if (/\\/engine\\/media\\/ping/.test(url)) { return new Error('connection refused'); }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      var n = document.getElementById('qcap-proxy-note');
+      return __fetchCalls.length >= 1 && MAIN.files[0] && n
+        && /Standard upload/.test(n.textContent || '');
+    }, function () {
+      var handed = MAIN.files && MAIN.files[0];
+      assert(handed && handed.name === 'small.mp4',
+             'a small clip with no engine still goes through Streamlit in local dev');
       var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
       assert(uploads.length === 0, 'no bytes may stream when the engine is down');
       console.log(JSON.stringify({ ok: true, handed: handed.name }));
@@ -464,7 +500,8 @@ ENGINE_DOWN_DRIVE = textwrap.dedent("""
 ENGINE_HTML_DRIVE = textwrap.dedent("""
     // A host without the proxy answers /engine/media/ping with the app's
     // HTML page (HTTP 200). It must NOT pass the probe — that would send
-    // uploads to a route that does not exist instead of falling back.
+    // uploads to a route that does not exist, and handing big files to
+    // Streamlit's uploader is the OOM.
     function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
     var MAIN = __input();
     MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
@@ -478,13 +515,19 @@ ENGINE_HTML_DRIVE = textwrap.dedent("""
     };
     __changeHandler({ target: MAIN, stopPropagation: function () {},
                       stopImmediatePropagation: function () {} });
-    waitFor(function () { return __fetchCalls.length >= 1 && MAIN.files[0]; }, function () {
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
       var handed = MAIN.files && MAIN.files[0];
-      assert(handed && handed.name === 'recitation.mp4',
-             'an HTML 200 from a proxyless host must fall back to Streamlit');
-      var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
-      assert(uploads.length === 0, 'no bytes may stream without the engine route');
-      console.log(JSON.stringify({ ok: true, handed: handed.name }));
+      assert(handed && handed.name === 'caption_carrier.qcap',
+             'big clip on a proxyless host must be refused, not handed to Streamlit');
+      handed.text().then(function (txt) {
+        var doc = JSON.parse(txt);
+        assert(doc.too_large === true, 'refusal carrier must be flagged too_large');
+        var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+        assert(uploads.length === 0, 'no bytes may stream without the engine route');
+        console.log(JSON.stringify({ ok: true, refused: true }));
+      }).catch(function (e) { console.error('FAIL: ' + e); process.exit(1); });
     });
 """)
 
@@ -889,12 +932,17 @@ def test_extraction_failure_aligns_on_the_raw_upload(tmp_path):
 
 
 @node_only
-def test_without_an_engine_the_original_file_is_handed_over(tmp_path):
+def test_without_an_engine_a_big_file_is_refused_not_buffered_by_streamlit(tmp_path):
     assert _run(tmp_path, "engine_down.js", ENGINE_DOWN_DRIVE)["ok"]
 
 
 @node_only
-def test_a_proxyless_host_degrades_to_streamlit(tmp_path):
+def test_without_an_engine_a_small_file_still_works_locally(tmp_path):
+    assert _run(tmp_path, "engine_down_small.js", SMALL_ENGINE_DOWN_DRIVE)["ok"]
+
+
+@node_only
+def test_a_proxyless_host_refuses_big_files_instead_of_buffering_them(tmp_path):
     assert _run(tmp_path, "engine_html.js", ENGINE_HTML_DRIVE)["ok"]
 
 

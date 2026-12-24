@@ -26,6 +26,10 @@ if DEPLOYED:
     PUBLIC_URL = ""
 
 _MAX_UPLOAD_BYTES = int(os.environ.get("QCAP_MAX_MB", "400")) * 1024 * 1024
+# Streamlit's own uploader buffers the whole body in this process's RAM, so
+# clips without a direct-upload carrier are capped low (local dev still
+# works; deployed clips stream straight to the engine via /engine/media).
+_LEGACY_MAX_BYTES = int(os.environ.get("QCAP_LEGACY_MAX_MB", "8")) * 1024 * 1024
 
 # Direct-to-engine upload: the browser slices the picked clip and streams it
 # to the caption engine over same-origin /engine/media/... routes (a small
@@ -1329,6 +1333,13 @@ if ss["align_result"] is None:
                 st.error(carrier.get("error") or f"Max {MAX_SIZE // (1024 * 1024)}MB.")
                 st.stop()
             carrier = carrier if (carrier and not carrier.get("too_large")) else None
+            if carrier is None and uploaded.size > _LEGACY_MAX_BYTES:
+                st.error(
+                    "Direct upload unavailable — this clip is too large for "
+                    f"the fallback uploader (max {_LEGACY_MAX_BYTES // (1024 * 1024)} MB). "
+                    "Try again in a moment."
+                )
+                st.stop()
             big = carrier["size"] if carrier else uploaded.size
             # A locally-rendered video never uploads its picture — only the
             # extracted soundtrack goes to the engine — so the raw-upload cap

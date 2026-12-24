@@ -5,7 +5,6 @@ import shutil
 import subprocess
 import threading
 import time
-import io
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse
 from contextlib import asynccontextmanager
@@ -123,13 +122,22 @@ def align_audio(
                 existing = ALIGN_KEYS.get(key)
                 if existing in ALIGN_JOBS:
                     return {"job_id": existing, "status": ALIGN_JOBS[existing]["status"]}
+        upload_path = None
         if file is not None and getattr(file, "filename", None):
-            content = file.file.read()
             filename = file.filename or "audio"
+            ext = os.path.splitext(filename)[1] or ".wav"
+            os.makedirs(TEMP_DIR, exist_ok=True)
+            upload_path = os.path.join(TEMP_DIR, f"job_{uuid.uuid4().hex}{ext}")
+            with open(upload_path, "wb") as fh:
+                while True:
+                    chunk = file.file.read(1 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
             media_path = None
         elif media_id:
             media_path = _media_path_or_404(media_id)
-            content, filename = None, None
+            filename = None
         else:
             raise HTTPException(status_code=400, detail="Upload a file or pass media_id of an earlier /media upload")
         jid = uuid.uuid4().hex
@@ -137,6 +145,11 @@ def align_audio(
             if key and key in ALIGN_KEYS:
                 existing = ALIGN_KEYS[key]
                 if existing in ALIGN_JOBS:
+                    if upload_path and os.path.exists(upload_path):
+                        try:
+                            os.remove(upload_path)
+                        except OSError:
+                            pass
                     return {"job_id": existing,
                             "status": ALIGN_JOBS[existing]["status"]}
             ALIGN_JOBS[jid] = {
@@ -149,12 +162,20 @@ def align_audio(
             }
             if key:
                 ALIGN_KEYS[key] = jid
-        threading.Thread(
-            target=_align_job_worker,
-            args=(jid, content, filename, media_path, duration, fps,
-                  width, height, asr_backend),
-            daemon=True,
-        ).start()
+        try:
+            threading.Thread(
+                target=_align_job_worker,
+                args=(jid, upload_path, filename, media_path, duration, fps,
+                      width, height, asr_backend),
+                daemon=True,
+            ).start()
+        except Exception:
+            if upload_path and os.path.exists(upload_path):
+                try:
+                    os.remove(upload_path)
+                except OSError:
+                    pass
+            raise
         return {"job_id": jid, "status": "queued"}
     if file is not None and getattr(file, "filename", None):
         return _align_impl(file, duration, fps, width, height, asr_backend)
@@ -162,6 +183,61 @@ def align_audio(
         return _align_impl(None, duration, fps, width, height, asr_backend,
                            media_path=_media_path_or_404(media_id))
     raise HTTPException(status_code=400, detail="Upload a file or pass media_id of an earlier /media upload")
+
+
+def _audible_end_from_array(audio_full, sr_full: int, dur: float) -> float:
+    """How far the audio is actually audible (last sample above -48 dBFS,
+    plus a 1 s hold) without building a full-length temporary array."""
+    try:
+        import numpy as np
+
+        block = 1 << 20
+        pos = len(audio_full)
+        while pos > 0:
+            start = max(0, pos - block)
+            seg = audio_full[start:pos]
+            loud = np.abs(seg) > 0.004
+            if loud.any():
+                idx = int(len(loud) - 1 - np.argmax(loud[::-1]))
+                return min(dur, (start + idx + 1.0) / sr_full)
+            pos = start
+    except Exception:
+        pass
+    return dur
+
+
+def _audible_end_from_file(path: str, sr_full: int, dur: float):
+    """Streamed _audible_end_from_array over a WAV file (scans backward in
+    bounded blocks). Returns None on error so the caller can fall back."""
+    try:
+        import numpy as np
+        import soundfile as sf
+
+        if sr_full <= 0:
+            return dur
+        block = 1 << 20
+        with sf.SoundFile(path) as f:
+            total = len(f)
+            multi = int(f.channels) > 1
+            pos = total
+            while pos > 0:
+                start = max(0, pos - block)
+                f.seek(start)
+                data = f.read(pos - start, dtype="float32", always_2d=True)
+                if data.shape[0] == 0:
+                    break
+                if multi:
+                    data = data.mean(axis=1)
+                else:
+                    data = data[:, 0]
+                loud = np.abs(data) > 0.004
+                if loud.any():
+                    idx = int(len(loud) - 1 - np.argmax(loud[::-1]))
+                    return min(dur, (start + idx + 1.0) / sr_full)
+                pos = start
+        return dur
+    except Exception:
+        return None
 
 
 def _align_impl(
@@ -200,8 +276,11 @@ def _align_impl(
             audio_path = os.path.join(TEMP_DIR, f"{uuid.uuid4()}{ext}")
             os.makedirs(TEMP_DIR, exist_ok=True)
             with open(audio_path, "wb") as f:
-                content = file.file.read()
-                f.write(content)
+                while True:
+                    chunk = file.file.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
         else:
             return ErrorResponse(error="Upload a file or pass media_id")
 
@@ -220,6 +299,7 @@ def _align_impl(
             source_path = old_path
 
         import soundfile as sf
+        from backend import vad as _vad
         from backend.vad import get_speech_segments, merge_segments, chunk_for_whisper, speech_span, silence_runs_from_segments
         from bisect import bisect_right
 
@@ -241,37 +321,61 @@ def _align_impl(
                     error=f"Audio too long ({_dur_probe / 60:.0f} min — this host "
                           f"allows {_max_min:.0f} min; trim the clip and retry)")
 
-        audio_full, sr_full = sf.read(audio_path, dtype="float32")
-        if len(audio_full.shape) > 1:
-            audio_full = audio_full.mean(axis=1)
-        dur = len(audio_full) / sr_full
+        # Streaming first: on the ONNX-VAD host, never decode the whole clip
+        # into memory. A 30-min clip is ~111MB float32 and every full-array
+        # temporary (np.abs bool, float64 copies) pushed the 512MB free host
+        # over its limit. Header probe gives duration/sample rate; backward
+        # block scan gives audible_end; ONNX VAD streams over the file.
+        # Torch/local hosts keep the exact in-memory path below.
+        audio_full = None
+        try:
+            info = sf.info(audio_path)
+            sr_full = int(info.samplerate) or 16000
+            dur = float(info.frames) / float(sr_full)
+        except Exception:
+            audio_full, sr_full = sf.read(audio_path, dtype="float32")
+            if len(audio_full.shape) > 1:
+                audio_full = audio_full.mean(axis=1)
+            dur = len(audio_full) / sr_full
+
         # How far the audio is actually AUDIBLE. The last caption is held
         # through a trailing outro (music), but not through trailing digital
         # silence — otherwise the last caption sits on screen for as long as
         # the file happens to be padded (measured: 6.7 s of caption over
         # silence on a clip that ends in silence).
-        try:
-            import numpy as np
-
-            # argmax over the reversed boolean: the old nonzero() built an
-            # int64 index for every loud sample (30 min = 7.6M -> 61MB; a
-            # full-length clip twice that), which the 512MB host cannot spare.
-            loud = np.abs(audio_full) > 0.004
-            if loud.any():
-                last = int(len(loud) - 1 - np.argmax(loud[::-1]))
-                audible_end = min(dur, (last + 1.0) / sr_full)
-            else:
-                audible_end = dur
-            del loud
-        except Exception:
-            audible_end = dur
+        audible_end = None
+        if audio_full is None:
+            audible_end = _audible_end_from_file(audio_path, sr_full, dur)
+        if audible_end is None:
+            if audio_full is None:
+                audio_full, sr_full = sf.read(audio_path, dtype="float32")
+                if len(audio_full.shape) > 1:
+                    audio_full = audio_full.mean(axis=1)
+                dur = len(audio_full) / sr_full
+            audible_end = _audible_end_from_array(audio_full, sr_full, dur)
         setp("analyzing speech…", 8)
 
         # Pause ground truth for caption splitting: real audio silence, NOT
         # Whisper word-gap math (those stamps drift 200-500ms and bleed into
         # silence). Derived from the unmerged VAD segments — one pass, both
         # silence data and speech region used.
-        raw_segs = get_speech_segments(audio_full, sr_full)
+        raw_segs = None
+        if audio_full is None:
+            try:
+                raw_segs = _vad.get_speech_segments_from_file(audio_path, sr_full)
+            except Exception:
+                raw_segs = None
+        if raw_segs is None:
+            if audio_full is None:
+                audio_full, sr_full = sf.read(audio_path, dtype="float32")
+                if len(audio_full.shape) > 1:
+                    audio_full = audio_full.mean(axis=1)
+                dur = len(audio_full) / sr_full
+            raw_segs = get_speech_segments(audio_full, sr_full)
+        # Free the decoded clip before provider calls / file-based ASR: it is
+        # not used past this point and would otherwise sit in RAM for the
+        # whole multi-minute align.
+        audio_full = None
         try:
             # Reused by POST /media/{id}/sync so the inspector does not pay
             # for a second VAD pass over the same file.
@@ -527,17 +631,17 @@ def _purge_old_align_jobs():
 
 
 class _JobUpload:
-    """Minimal UploadFile stand-in so the worker can run _align_impl with the
-    bytes already read in the request handler."""
+    """Minimal UploadFile stand-in over a temp file on disk so the worker
+    never holds the whole uploaded audio in memory."""
 
-    def __init__(self, filename: str, content: bytes):
+    def __init__(self, filename: str, fileobj):
         self.filename = filename
-        self.file = io.BytesIO(content)
+        self.file = fileobj
 
 
 def _align_job_worker(
     jid: str,
-    content: bytes,
+    upload_path: str | None,
     filename: str,
     media_path: str | None,
     duration: float | None,
@@ -566,10 +670,11 @@ def _align_job_worker(
                     asr_backend, p=p, media_path=media_path,
                 )
             else:
-                result = _align_impl(
-                    _JobUpload(filename, content), duration, fps, width, height,
-                    asr_backend, p=p,
-                )
+                with open(upload_path, "rb") as fh:
+                    result = _align_impl(
+                        _JobUpload(filename, fh), duration, fps, width, height,
+                        asr_backend, p=p,
+                    )
         finally:
             ALIGN_PIPELINE_LOCK.release()
         dumps = result.model_dump()
@@ -580,6 +685,12 @@ def _align_job_worker(
     except Exception as e:
         job["status"] = "error"
         job["error"] = str(e)
+    finally:
+        if upload_path:
+            try:
+                os.remove(upload_path)
+            except OSError:
+                pass
 
 
 @app.get("/align/status/{job_id}")
@@ -1269,17 +1380,23 @@ def _sync_layers_for(media_id: str, max_points: int) -> dict:
         return hit
 
     import soundfile as sf
-    from backend.sync_audit import audio_layers
+    from backend.sync_audit import audio_layers, audio_layers_from_file
 
     wav, owned = ensure_16k_mono(path)
     try:
-        audio, sr = sf.read(wav, dtype="float32")
-        if getattr(audio, "ndim", 1) > 1:
-            audio = audio.mean(axis=1)
         with _SYNC_CACHE_LOCK:
             runs = _VAD_RUNS_CACHE.get(_cache_key(path))
-        layers = audio_layers(audio, sr, max_points=int(max_points),
-                              speech_runs=runs)
+        # Stream over the 16k WAV on the ONNX-VAD host: no full decode, no
+        # float64 RMS blow-up. Falls back to the in-memory path on hosts
+        # where streaming is unavailable (torch VAD / no ONNX runtime).
+        layers = audio_layers_from_file(
+            wav, 16000, max_points=int(max_points), speech_runs=runs)
+        if layers is None:
+            audio, sr = sf.read(wav, dtype="float32")
+            if getattr(audio, "ndim", 1) > 1:
+                audio = audio.mean(axis=1)
+            layers = audio_layers(audio, sr, max_points=int(max_points),
+                                  speech_runs=runs)
     finally:
         if owned:
             try:
@@ -1427,7 +1544,11 @@ async def render_video(
             video_path = os.path.join(TEMP_DIR, f"input_{uuid.uuid4()}{ext}")
             os.makedirs(TEMP_DIR, exist_ok=True)
             with open(video_path, "wb") as f:
-                f.write(await file.read())
+                while True:
+                    chunk = await file.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
         elif media_id:
             video_path = _media_path_or_404(media_id)
             cleanup_input = False
@@ -1530,7 +1651,11 @@ async def render_preview_frame(
         video_path = os.path.join(TEMP_DIR, f"preview_{uuid.uuid4()}{ext}")
         os.makedirs(TEMP_DIR, exist_ok=True)
         with open(video_path, "wb") as f:
-            f.write(await file.read())
+            while True:
+                chunk = await file.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
 
         styles = _parse_style_form(
             font_size=font_size,
