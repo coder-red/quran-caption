@@ -371,6 +371,63 @@ def test_align_impl_reports_fallback_reason(monkeypatch):
     assert "402" in out.engine_note and "QUD unavailable" in out.engine_note
 
 
+def test_qud_request_overlaps_the_local_vad(monkeypatch):
+    """The remote QUD call must be in flight while the local VAD runs, so its
+    network/GPU time hides behind the VAD instead of adding to the align."""
+    import threading
+    import time
+    import backend.main as m
+    from backend import vad as vad_mod
+
+    wav = os.path.join("data", "test_multisurah.wav")
+    if not os.path.exists(wav):
+        pytest.skip("no wav fixture")
+
+    events = []
+    qud_started = threading.Event()
+    vad_started = threading.Event()
+    vad_done = threading.Event()
+
+    class FakeQud:
+        name = "qud"
+
+        def align(self, path, progress_cb=None):
+            events.append("qud_start")
+            qud_started.set()
+            assert vad_started.wait(5), "VAD never started while QUD was in flight"
+            assert vad_done.wait(5), "VAD never finished"
+            time.sleep(0.05)
+            if progress_cb:
+                progress_cb(30, "queued gpu")
+            events.append("qud_end")
+            return {"segments": [_qseg(59, 1, 1, 11)]}
+
+    def fake_vad(path, sr):
+        events.append("vad_start")
+        vad_started.set()
+        assert qud_started.wait(5), "QUD was not started before the VAD"
+        time.sleep(0.05)
+        events.append("vad_end")
+        vad_done.set()
+        return [(0.0, 9.0)]
+
+    monkeypatch.setattr(m, "get_asr_provider", lambda name=None: FakeQud())
+    monkeypatch.setattr(vad_mod, "get_speech_segments_from_file", fake_vad)
+    monkeypatch.setattr(m, "_audible_end_from_file", lambda *a, **k: 9.0)
+    stages = []
+    out = m._align_impl(None, asr_backend="qud", media_path=wav,
+                        p=lambda stage, pct: stages.append((stage, pct)))
+    assert out.engine == "qud"
+    # Both sides waited on each other's start event, so the QUD request was
+    # already in flight before the VAD finished, and it only completed after.
+    assert events.index("qud_start") < events.index("vad_end")
+    assert events.index("vad_end") < events.index("qud_end")
+    # QUD's stage labels are buffered until the VAD reports, so the progress
+    # display never jumps backwards.
+    labels = [s for s, _ in stages]
+    assert labels.index("speech segments found") < labels.index("queued gpu")
+
+
 def test_align_impl_reports_qud_failure_when_no_fallback(monkeypatch):
     import backend.main as m
 

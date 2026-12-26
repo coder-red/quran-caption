@@ -5,7 +5,6 @@ import sys
 import time
 import uuid
 
-import pandas as pd
 import requests
 import streamlit as st
 
@@ -193,8 +192,12 @@ def ensure_render_video(vfile) -> str | None:
 
 @st.cache_resource
 def _ensure_backend():
-    """On Spaces: start the FastAPI child process. No model pre-downloads —
-    the slim deploy uses the hosted ASR (ASR_BACKEND=groq)."""
+    """On Spaces: start the FastAPI child process and return at once.
+
+    Waiting here for /health kept the whole first script run (and therefore
+    the uploader / page) blocked while the engine imported its stack on the
+    slow host. The child boots in parallel with the now-interactive page;
+    the browser's /engine/media ping retries until it answers."""
     if not DEPLOYED:
         return
     import urllib.request
@@ -206,7 +209,6 @@ def _ensure_backend():
         pass
 
     import subprocess
-    import sys
 
     os.makedirs("temp", exist_ok=True)
     subprocess.Popen(
@@ -215,14 +217,6 @@ def _ensure_backend():
         stdout=open(os.path.join("temp", "uvicorn.log"), "ab"),
         stderr=open(os.path.join("temp", "uvicorn.err.log"), "ab"),
     )
-    deadline = time.time() + 180
-    while time.time() < deadline:
-        try:
-            urllib.request.urlopen(f"{API_URL}/health", timeout=2)
-            return
-        except Exception:
-            time.sleep(2)
-    st.warning("Caption engine failed to start on this instance.")
 
 st.set_page_config(
     page_title="Quran Caption",
@@ -1895,6 +1889,8 @@ if ss["align_result"] is not None and ss["segments"]:
             options=["All"] + [str(a) for a in ayahs],
             help="Filter the table to one ayah. Switch back to All to edit.",
         )
+        import pandas as pd
+
         full_df = pd.DataFrame(ss["segments"])[["ayah", "start", "end", "text_ar", "text_en"]]
         if jump == "All":
             df, editable = full_df, True

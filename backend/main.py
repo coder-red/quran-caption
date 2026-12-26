@@ -263,6 +263,11 @@ def _align_impl(
     # 16 kHz mono WAV) and must be deleted when the run ends. The stored
     # /media copy is never owned — it has to survive for the render step.
     audio_owned = False
+    qud_pool = None
+    qud_pre = None
+    qud_qbuf = []
+    qud_qlock = threading.Lock()
+    qud_qready = [False]
 
     def setp(stage: str, pct: float):
         if p:
@@ -356,6 +361,27 @@ def _align_impl(
             audible_end = _audible_end_from_array(audio_full, sr_full, dur)
         setp("analyzing speech…", 8)
 
+        # QUD aligns the uploaded source remotely (seconds of network + GPU),
+        # while the VAD below is local CPU. Start the QUD request NOW so its
+        # wall time hides completely behind extraction/VAD instead of adding
+        # to them. Its stage labels are buffered until the VAD reports, then
+        # released so the progress display stays monotonic.
+        provider = get_asr_provider(asr_backend)
+        if provider is not None and getattr(provider, "name", "") == "qud" \
+                and callable(getattr(provider, "align", None)):
+            from concurrent.futures import ThreadPoolExecutor
+
+            def _qprog(pct, label):
+                with qud_qlock:
+                    if not qud_qready[0]:
+                        qud_qbuf.append((label, pct))
+                        return
+                setp(label, pct)
+
+            qud_pool = ThreadPoolExecutor(max_workers=1)
+            qud_pre = qud_pool.submit(_qud_align_raw, provider,
+                                      source_path or audio_path, _qprog)
+
         # Pause ground truth for caption splitting: real audio silence, NOT
         # Whisper word-gap math (those stamps drift 200-500ms and bleed into
         # silence). Derived from the unmerged VAD segments — one pass, both
@@ -391,6 +417,15 @@ def _align_impl(
         if not segs:
             return ErrorResponse(error="No speech detected in audio")
         setp("speech segments found", 15)
+        if qud_pre is not None:
+            with qud_qlock:
+                done_already = qud_pre.done()
+                buffered = list(qud_qbuf)
+                qud_qbuf.clear()
+                qud_qready[0] = True
+            if not done_already:
+                for label, pct in buffered:
+                    setp(label, pct)
 
         # How far the last caption is held. It must cover the voice AND a
         # trailing outro, but not trailing silence: the neural VAD says
@@ -403,11 +438,11 @@ def _align_impl(
             last_speech_end = dur
         _hold_end = min(dur, max(last_speech_end, float(audible_end)))
 
-        provider = get_asr_provider(asr_backend)
         if provider is not None and getattr(provider, "name", "") == "qud":
             try:
                 return _align_with_qud(provider, source_path or audio_path,
-                                       raw_segs, sil_runs, _hold_end, setp)
+                                       raw_segs, sil_runs, _hold_end, setp,
+                                       pre=qud_pre)
             except QudUnavailable as exc:
                 fallback = get_asr_provider(QUD_FALLBACK)
                 if fallback is None or getattr(fallback, "name", "") == "qud":
@@ -580,6 +615,8 @@ def _align_impl(
     except Exception as e:
         return ErrorResponse(error=str(e))
     finally:
+        if qud_pool is not None:
+            qud_pool.shutdown(wait=False)
         forced_aligner.unload()
         for p in temp_slices:
             if p and p != audio_path and os.path.exists(p):
@@ -1004,27 +1041,44 @@ def _qud_match_infos(quran_segments: list[dict]) -> list[MatchInfo]:
     return infos
 
 
-def _align_with_qud(provider, audio_path: str, raw_segs, sil_runs,
-                    audible_end: float | None = None,
-                    p=None) -> AlignResponse | ErrorResponse:
-    """QUD aligner path: QUD returns ayah-referenced words with phoneme-level
-    times, so no ASR transcript, detector or forced alignment is involved.
-    The captions are the canon text of exactly the words it heard."""
+def _qud_align_raw(provider, audio_path: str, progress_cb=None) -> dict:
+    """Blocking QUD upload + align, returning the validated raw response."""
     from backend.providers.qud import validate_response
 
-    def setp(stage: str, pct: float):
-        if p:
-            p(stage, pct)
-
     try:
-        result = validate_response(provider.align(
+        return validate_response(provider.align(
             audio_path,
-            progress_cb=lambda pct, label: setp(label, pct),
+            progress_cb=progress_cb,
         ))
     except QudUnavailable:
         raise
     except Exception as exc:
         raise QudUnavailable(f"QUD aligner failed: {exc}") from exc
+
+
+def _align_with_qud(provider, audio_path: str, raw_segs, sil_runs,
+                    audible_end: float | None = None,
+                    p=None, pre=None) -> AlignResponse | ErrorResponse:
+    """QUD aligner path: QUD returns ayah-referenced words with phoneme-level
+    times, so no ASR transcript, detector or forced alignment is involved.
+    The captions are the canon text of exactly the words it heard.
+    `pre`: optional Future already running _qud_align_raw (started before the
+    local VAD so the remote request hides behind it)."""
+    def setp(stage: str, pct: float):
+        if p:
+            p(stage, pct)
+
+    if pre is not None:
+        try:
+            result = pre.result()
+        except QudUnavailable:
+            raise
+        except Exception as exc:
+            raise QudUnavailable(f"QUD aligner failed: {exc}") from exc
+    else:
+        result = _qud_align_raw(
+            provider, audio_path,
+            progress_cb=lambda pct, label: setp(label, pct))
 
     segments_q = result.get("segments") or []
     quran = [s for s in segments_q if isinstance(s, dict)

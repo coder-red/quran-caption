@@ -758,6 +758,86 @@ PING_LATE_DRIVE = textwrap.dedent("""
     }, 4000);
 """)
 
+EXTRACT_BEFORE_PING_DRIVE = textwrap.dedent("""
+    // On a cold host the engine ping retries while it boots. The browser must
+    // decode/encode the soundtrack during that wait instead of sitting idle
+    // until the engine answers.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
+    var PING = 0, pingOkAt = 0, proxyAt = 0;
+    window.QcapProxy = {
+      buildAudioProxy: function () {
+        proxyAt = Date.now();
+        return Promise.resolve({
+          file: new File([new Uint8Array(2000000)], 'a.ogg', { type: 'audio/ogg' }),
+          bytes: 2000000, originalBytes: 40000000, ratio: 0.05,
+          format: 'ogg_opus', durationSec: 480
+        });
+      }
+    };
+    __fetchBehavior = function (url) {
+      if (/\\/engine\\/media\\/ping/.test(url)) {
+        PING++;
+        if (PING < 2) { return new Error('engine not up yet'); }
+        pingOkAt = Date.now();
+        return { ok: true, status: 200, json: { ok: true } };
+      }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      assert(PING >= 2, 'the preflight must retry the engine, pings=' + PING);
+      assert(proxyAt > 0, 'the soundtrack extraction must run');
+      assert(proxyAt < pingOkAt,
+             'extraction must start before the engine ping resolves: ' + proxyAt + ' vs ' + pingOkAt);
+      console.log(JSON.stringify({ ok: true, pings: PING }));
+    }, 4000);
+""")
+
+ENGINE_BOOTING_PING_DRIVE = textwrap.dedent("""
+    // The page now loads before the child engine finishes booting: the
+    // embedded proxy answers 502 {"ok":false} until it is up. That must be
+    // retried even when the generic ping-retry budget is zero, so an early
+    // pick still lands in direct mode instead of the legacy uploader.
+    function assert(c, msg) { if (!c) { console.error('FAIL: ' + msg); process.exit(1); } }
+    var MAIN = __input();
+    MAIN.files = [__makeFile('recitation.mp4', 'video/mp4', 40000000)];
+    window.__qcapEnginePingRetries = 0;
+    window.__qcapEngineBootRetries = 2;
+    var PING = 0;
+    window.QcapProxy = {
+      buildAudioProxy: function () {
+        return Promise.resolve({
+          file: new File([new Uint8Array(2000000)], 'a.ogg', { type: 'audio/ogg' }),
+          bytes: 2000000, originalBytes: 40000000, ratio: 0.05,
+          format: 'ogg_opus', durationSec: 480
+        });
+      }
+    };
+    __fetchBehavior = function (url) {
+      if (/\\/engine\\/media\\/ping/.test(url)) {
+        PING++;
+        if (PING < 3) { return { ok: false, status: 502, json: { ok: false } }; }
+        return { ok: true, status: 200, json: { ok: true } };
+      }
+      return { ok: true, status: 200 };
+    };
+    __changeHandler({ target: MAIN, stopPropagation: function () {},
+                      stopImmediatePropagation: function () {} });
+    waitFor(function () {
+      return MAIN.files && MAIN.files[0] && MAIN.files[0].name === 'caption_carrier.qcap';
+    }, function () {
+      assert(PING >= 3, 'the booting engine must be retried, pings=' + PING);
+      var uploads = __fetchCalls.filter(function (c) { return /\\/upload/.test(c.url); });
+      assert(uploads.length >= 1, 'the direct stream must run once the engine boots');
+      console.log(JSON.stringify({ ok: true, pings: PING }));
+    }, 4000);
+""")
+
 BOOT_RETRY_DRIVE = textwrap.dedent("""
     // The free host restarts the engine child mid-transfer: the embedded
     // proxy answers 502 while it boots. The slice must be retried, not
@@ -980,6 +1060,16 @@ def test_big_clip_is_not_handed_to_streamlit_when_the_engine_is_down(tmp_path):
 @node_only
 def test_a_late_engine_still_lands_direct(tmp_path):
     assert _run(tmp_path, "late.js", PING_LATE_DRIVE)["ok"]
+
+
+@node_only
+def test_soundtrack_extraction_starts_before_the_engine_ping_resolves(tmp_path):
+    assert _run(tmp_path, "extractping.js", EXTRACT_BEFORE_PING_DRIVE)["ok"]
+
+
+@node_only
+def test_a_booting_engine_502_is_retried_even_without_generic_ping_retries(tmp_path):
+    assert _run(tmp_path, "booting.js", ENGINE_BOOTING_PING_DRIVE)["ok"]
 
 
 @node_only

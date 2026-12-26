@@ -351,21 +351,36 @@
     // A cold engine needs longer than 10 s to import the caption stack on a
     // 0.1-core host; the old 4-ping window dropped picks into the legacy
     // whole-file upload (slow/OOM) on the live service.
-    var tries = Number(window.__qcapEnginePingRetries != null
-                       ? window.__qcapEnginePingRetries : 12) + 1;
+    // The embedded proxy answers 502 {"ok":false} while the child engine is
+    // still booting (the page now loads before the engine is ready), so that
+    // case gets a longer window than a host that simply has no engine route.
+    var downTries = Number(window.__qcapEnginePingRetries != null
+                           ? window.__qcapEnginePingRetries : 12) + 1;
+    var bootTries = Number(window.__qcapEngineBootRetries != null
+                           ? window.__qcapEngineBootRetries : 24) + 1;
     function ping() {
       return fetch('/engine/media/ping', { method: 'GET' })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (d) { return !!(d && d.ok === true); })
-        .catch(function () { return false; });
+        .then(function (r) {
+          return r.json().then(function (d) {
+            if (d && d.ok === true) { return 'ok'; }
+            if (d && d.ok === false && r.status === 502) { return 'booting'; }
+            return 'down';
+          }, function () { return 'down'; });
+        })
+        .catch(function () { return 'down'; });
     }
-    function attempt(left) {
-      return ping().then(function (ok) {
-        if (ok || left <= 1) { return ok; }
-        return sleep(2500).then(function () { return attempt(left - 1); });
+    function attempt(leftDown, leftBoot) {
+      return ping().then(function (st) {
+        if (st === 'ok') { return true; }
+        if (st === 'booting') {
+          if (leftBoot <= 1) { return false; }
+          return sleep(2500).then(function () { return attempt(leftDown, leftBoot - 1); });
+        }
+        if (leftDown <= 1) { return false; }
+        return sleep(2500).then(function () { return attempt(leftDown - 1, leftBoot); });
       });
     }
-    return attempt(tries);
+    return attempt(downTries, bootTries);
   }
 
   function hand(input, file) {
@@ -459,6 +474,28 @@
 
       note('Uploading…');
 
+      var rawExt = extOf(f.name) || (isVid ? '.mp4' : '.mp3');
+      var key = savedKey(f);
+      var saved = loadSaved(key);
+      if (saved && (saved.total !== f.size || saved.ext !== rawExt)) { saved = null; }
+      var savedAudio = !!(saved && typeof saved.audio === 'string' && saved.audio);
+
+      function startExtraction() {
+        return probeDuration(f).then(function (sec) {
+          if (sec > MAX_PROXY_SECONDS) { throw new Error('clip too long to extract'); }
+          return window.QcapProxy.buildAudioProxy(f, { bitrate: 32000, format: 'ogg_opus' });
+        });
+      }
+
+      // Decode/encode the soundtrack right away, in parallel with the engine
+      // ping: on a cold host the ping retries while the engine boots, and the
+      // upload then starts as soon as both are ready.
+      var preExtracting = null;
+      if (extractable && !savedAudio) {
+        preExtracting = startExtraction();
+        preExtracting.catch(function () {});
+      }
+
       return engineAvailable().then(async function (ok) {
       if (seq !== pickSeq) { return; }
       if (!ok) {
@@ -478,13 +515,8 @@
         return;
       }
 
-      var rawExt = extOf(f.name) || (isVid ? '.mp4' : '.mp3');
-      var key = savedKey(f);
-      var saved = loadSaved(key);
-      if (saved && (saved.total !== f.size || saved.ext !== rawExt)) { saved = null; }
       var rawId = (saved && typeof saved.rawId === 'string' && saved.rawId) ? saved.rawId : uid();
-      var audioId = (saved && typeof saved.audio === 'string' && saved.audio) ? saved.audio : null;
-      var savedAudio = !!(saved && audioId);
+      var audioId = savedAudio ? saved.audio : null;
       var savedRaw = !!(saved && saved.rawId === rawId && saved.total === f.size);
 
       function persist() {
@@ -633,10 +665,7 @@
         // the soundtrack was being extracted in the browser. With local
         // render the picture stays in the browser entirely.
         if (!localFlag) { bootRaw(); }
-        var extracting = probeDuration(f).then(function (sec) {
-          if (sec > MAX_PROXY_SECONDS) { throw new Error('clip too long to extract'); }
-          return window.QcapProxy.buildAudioProxy(f, { bitrate: 32000, format: 'ogg_opus' });
-        });
+        var extracting = preExtracting || startExtraction();
         extracting.then(function (res) {
           if (seq !== pickSeq) { return null; }
           // Give the small soundtrack priority at the next slice boundary.
