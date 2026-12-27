@@ -476,10 +476,7 @@ def assert_complete_phrases(expected, cues):
         last = start
         for i in range(start, start + len(words)):
             covered[i] = True
-    # Standalone dash tokens are display debris the cleaner drops from
-    # cue edges (2026-12-11) — not words that must be shown.
-    assert all(c or set(w) <= {"-", "\u2013", "\u2014"}
-               for c, w in zip(covered, expected)), expected
+    assert all(covered), expected
 
 
 def test_english_within_a_cue_is_the_translation_of_its_arabic():
@@ -512,25 +509,13 @@ def test_english_reordering_is_not_misplaced():
     assert len(first.split()) <= 8, first
 
 
-def test_every_ayah_cue_has_english_and_shows_its_arabics_clause():
-    """Whole Al-Mulk through the QUD path: every cue carries English, the
-    cues of an ayah read as its complete translation in order (each cue one
-    complete contiguous clause slice), no cue stops on a dangling function
-    word, and no cue trails its last Arabic word by more than 2 gloss
-    words. (2026-12-10: the clause model replaced exact-stop — English
-    translates the Arabic on screen, it is no longer cut at the voice.)"""
-    from backend.segmenter import _EN_DANGLING, _ar_to_en_pos, _word_core
+def test_every_ayah_cue_has_english_and_stops_at_its_last_word():
+    """Whole Al-Mulk through the QUD path: every cue carries some English,
+    the cues of an ayah read as its complete translation in order, and each
+    cue's English STOPS at the translation of its last recited Arabic word
+    (exact-stop partition, within 2 words of the gloss-map target)."""
+    from backend.segmenter import _ar_to_en_pos
     from data.quran_text import load_word_glosses
-
-    def ends_dangling(text):
-        shown = text.split()
-        if not shown or len(shown) <= 1:
-            return False
-        # A clause-terminated ending governs its last word ("...leave with
-        # you," / "...thrown into it,") — dangling only without punctuation.
-        w = shown[-1].rstrip("\"'”’)]")
-        return _word_core(shown[-1]) in _EN_DANGLING and not (
-            w and w[-1] in ".,;:!?")
 
     qs, t0 = [], 0.0
     for a in range(1, 15):
@@ -545,22 +530,18 @@ def test_every_ayah_cue_has_english_and_shows_its_arabics_clause():
         assert cues
         for cue in cues:
             assert cue["text_en"].strip(), cue
-            assert not ends_dangling(cue["text_en"]), cue
         expected = texts_en[f"67:{ayah}"].split()
         assert_complete_phrases(expected, cues)
         gl = glosses.get(f"67:{ayah}")
         n_ar = len(load_ayah_texts()[f"67:{ayah}"].split())
         if gl and len(gl) == n_ar:
             pos = _ar_to_en_pos(gl, expected, n_ar)
-            ar_cum = last_start = 0
+            en_end = ar_cum = 0
             for cue in cues:
-                words = cue["text_en"].split()
-                start = next(i for i in range(len(expected) - len(words) + 1)
-                             if expected[i:i + len(words)] == words)
+                en_end += len(cue["text_en"].split())
                 ar_cum += len(cue["text_ar"].split())
-                assert pos[ar_cum - 1] <= start + len(words) + 2, (
-                    ayah, cue["text_ar"], cue["text_en"], pos[ar_cum - 1])
-                last_start = start
+                assert abs(en_end - (pos[ar_cum - 1] + 1)) <= 2, (
+                    ayah, cue["text_ar"], cue["text_en"])
 
 
 def test_repeat_shows_the_same_english_both_times():

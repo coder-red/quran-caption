@@ -833,21 +833,7 @@ def apply_sync_padding(
                 if any(p == q or p in q or q in p for q in parts):
                     continue
                 parts.append(p)
-            pieces = parts + ([a] if a else [])
-            if key == "text_en" and len(pieces) > 1:
-                # A carried phrase with no terminal punctuation run into a
-                # capitalised next phrase read as one garbled sentence
-                # ("And water poured out And fruit..." 56:31→32): separate
-                # them with a dash instead of a bare space.
-                joined = pieces[0]
-                for p in pieces[1:]:
-                    last = joined.rstrip()[-1:] if joined.strip() else ""
-                    sep = " " if last in ".,;:!?" or joined.rstrip().endswith("-") \
-                        else (" \u2014 " if p[:1].isupper() else " ")
-                    joined += sep + p
-                merged[key] = joined.strip()
-            else:
-                merged[key] = " ".join(pieces).strip()
+            merged[key] = " ".join(parts + ([a] if a else [])).strip()
         return merged
 
     for i, seg in enumerate(segs):
@@ -2063,29 +2049,15 @@ def _clause_spans(en_words: list[str], lo: int, hi: int,
                          and b - bounds[bi - 1] < 4)
         if dash_fragment:
             continue
-        # A caption must never END on Sahih's standalone dash either
-        # ("And the companions of the left -" measured on 56:41, 6 words):
-        # when the words before the dash are a short fragment (<= 6), the
-        # dash separates clauses INSIDE one displayed phrase — accumulate
-        # past it. A longer complete clause before the dash ("...from
-        # them - you did not spur..." 59:6, 10 words) still emits there;
-        # the display cleaner drops the trailing dash token itself.
-        if b < hi and set(en_words[b - 1]) <= {"-", "\u2013", "\u2014"} \
-                and (b - 1 - start) <= 6:
-            continue
         # A fresh noun phrase (article / capitalised word) after a comma is
         # a phrase worth showing on its own even at 4-5 words: "They will
         # say, \"Yes,\" | a warner had come to us" — accumulating to 6 words
         # swallowed the warner phrase into the first cue (67:9). A pronoun
         # subject after a subordinate clause ("If you are expelled, | we
-        # will surely leave...") is NOT: that comma is mid-sentence. Nor is
-        # the capitalised pronoun "I" inside a quotation ("He will say,
-        # \"Oh, I wish I had sent..." 89:24 emitted `He will say, "Oh,`
-        # alone on screen because `I` looked like a fresh noun phrase).
-        fresh_np = (b < hi
-                    and (next_core in {"a", "an", "the"}
-                         or (en_words[b][:1].isupper() and next_core != "i"
-                             and not _strong_end(en_words[b - 1]))))
+        # will surely leave...") is NOT: that comma is mid-sentence.
+        fresh_np = b < hi and (next_core in {"a", "an", "the"}
+                               or (en_words[b][:1].isupper()
+                                   and not _strong_end(en_words[b - 1])))
         if b == hi or (length >= 6 and last_core not in continues
                        and next_core not in stranded_openers) or (
                 _strong_end(en_words[b - 1]) and length >= 4) or (
@@ -2240,36 +2212,6 @@ def _exact_partition(en_words: list[str], lo: int, hi: int,
     return [(bounds[i], bounds[i + 1]) for i in range(k)]
 
 
-def _clean_cue_en(words: list[str]) -> str:
-    """Drop trailing display debris from one cue's English slice.
-
-    Measured on fresh clips (2026-12-11): a slice ending in stray quote
-    tokens (68:28 `'Why do you not exalt [Allah]?' "`), a trailing
-    standalone dash, or a bracketed helper gloss with no terminal
-    punctuation ("For the companions of the right [who are]" — Sahih's
-    sentence continues into the next ayah, so the bracket reads cut off)
-    all look broken on screen even though the slice boundaries are right.
-    Only trailing debris is removed; a bracket group carrying content
-    words ("[to record].") or closing punctuation is kept."""
-    out = list(words)
-    while len(out) > 1 and set(out[-1]) <= set("\"'‘’“”"):
-        out.pop()
-    while len(out) > 1 and set(out[-1]) <= {"-", "\u2013", "\u2014"}:
-        out.pop()
-    while len(out) > 1 and out[-1].endswith("]"):
-        j = len(out) - 1
-        while j >= 0 and "[" not in out[j]:
-            j -= 1
-        if j < 0:
-            break
-        group = [_word_core(w) for w in out[j:]]
-        if group and all(w in _EN_DANGLING or w in _EN_LIGHT for w in group):
-            del out[j:]
-        else:
-            break
-    return " ".join(out)
-
-
 def _qud_cue_english(segments: list[dict], texts_ar: dict,
                      texts_en: dict) -> None:
     """Assign each cue its own slice of the ayah translation, once, at the
@@ -2277,28 +2219,21 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
     local paths so every engine shows the same English for the same cues.
 
     Each cue's canon Arabic words locate it in the ayah (a repeat restarts
-    at its own words). Primary model (2026-12-10, user-approved reversal of
-    exact-stop): the English TRANSLATES THE ARABIC TEXT ON SCREEN. The
-    run's translation is partitioned into complete clauses
-    (`_clause_spans`) and each cue shows the whole clause its Arabic words
-    belong to (`_assign_spans_to_cues`, anchored on the gloss-mapped
-    position of the cue's last Arabic word) — cues inside one clause share
-    it, held for ~2 cues, then the English advances. The superseded
-    exact-stop model (`_exact_partition`) cut every cue's English at the
-    translation of its last recited word, i.e. it translated the VOICE
-    timing: whenever a breath phrase ended mid-sentence the caption ended
-    mid-sentence ("Who feared the Most" / "Merciful...", "and on the",
-    "to him, and" — 13/114 dangling endings measured on a fresh Qaf clip
-    against the reference's complete-clause captions). Exact-stop survives
-    only as the fallback for a slice the clause model cannot cover.
-    Doing this at the cue level (not per phrase, then again per cue) is
-    what keeps a breath-split piece from ending the translation on a bare
-    "He"/"the" — the clause assignment can move across the whole sentence
-    instead of within one phrase slice. Runs of cues that do NOT continue
-    in canon (a repeat) start their translation over, which is what the
-    reciter is doing. Openers at ayah 0 carry their complete opener
-    translation; wordless bridges keep whatever English earlier stages
-    gave them."""
+    at its own words). Primary model (`_exact_partition`, the QuranCaption
+    trim): the run's English is cut so every cue's English STOPS at the
+    translation of its last recited Arabic word (gloss map
+    `_ar_to_en_pos` targets, DP-tuned ±1-2 words to avoid dangling
+    endings / bracket splits) — Arabic and English stop together, neither
+    spoils ahead nor trails behind. Fallback (no gloss data or a slice
+    too short to cover every cue): held complete phrases
+    (`_clause_spans` + `_assign_spans_to_cues`). Doing this at the cue
+    level (not per phrase, then again per cue) is what keeps a breath-split
+    piece from ending the translation on a bare "He"/"the" — the cut can
+    move across the whole sentence instead of within one phrase slice.
+    Runs of cues that do NOT continue in canon (a repeat) start their
+    translation over, which is what the reciter is doing. Cues it cannot
+    place (openers at ayah 0, wordless bridges) keep whatever English
+    earlier stages gave them."""
     runs: list[tuple[tuple[int, int], list[tuple[dict, int, int]]]] = []
     key = None
     canon: list[str] = []
@@ -2306,38 +2241,6 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
     for cue in segments:
         words = (cue.get("text_ar") or "").split()
         surah, ayah = int(cue.get("surah") or 0), int(cue.get("ayah") or 0)
-        if words and surah >= 1 and ayah in (0, 1):
-            # Openers (takbir / isti'adha at ayah 0, the Bismillah shown as
-            # ayah 1 of the following surah — 50:1 on the Qaf test clip,
-            # 1:1 on the QUD path) are not placed by the run machinery
-            # below — the Bismillah cues' Arabic spelling often differs
-            # from canon 1:1 by a mark (_find_canon_seq misses, cue keeps
-            # stale/empty English), and leaving their phrase-level English
-            # in place chopped them mid-sentence ("I seek refuge" / "in
-            # Allah from the accursed Satan." on the Qaf test clip). The
-            # English translates the Arabic opener, so every cue reciting
-            # part of it carries the opener's COMPLETE translation, held
-            # like a clause span. Matching is on the Arabic words: only
-            # the Bismillah itself has بِسْمِ ٱللَّهِ… as an ayah-1 text.
-            norm = [_normalize(w) for w in words]
-            matched_en = None
-            for kind, canon_words, _raw_ar, raw_en in OPENERS:
-                if (kind == "bismillah") != (ayah == 1):
-                    continue
-                if any(canon_words[s:s + len(norm)] == norm
-                       for s in range(len(canon_words) - len(norm) + 1)):
-                    matched_en = (texts_en.get("1:1") or raw_en) \
-                        if kind == "bismillah" else raw_en
-                    break
-            if matched_en is not None:
-                cue["text_en"] = matched_en
-                key = None
-                continue
-            if ayah == 0:
-                key = None
-                continue
-            # Ayah-1 cue whose words are not the Bismillah: fall through to
-            # the run machinery like any other ayah.
         if not words or surah < 1 or ayah < 1:
             key = None
             continue
@@ -2381,35 +2284,10 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             lo, hi = f, l
 
         k = len(items)
-        # Primary model: complete clauses translating the Arabic on screen,
-        # advancing about every two cues. Cues reciting inside one clause
-        # share its whole translation instead of each getting a slice cut
-        # at its last word ("There is no deity" / "except You;" / "the
-        # Most" under exact-stop). The assignment is anchored on each
-        # cue's canon Arabic range via the gloss map, so the English a cue
-        # shows is the translation OF ITS ARABIC WORDS' clause — narration
-        # timing no longer decides where the English sentence may end.
-        spans = _clause_spans(en_words, lo, hi, min_spans=max(2, (k + 1) // 2))
-        while len(spans) > k:  # every phrase must be shown at least once
-            i = min(range(len(spans) - 1),
-                    key=lambda j: spans[j + 1][0] - spans[j][0])
-            spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
-        if spans:
-            assign = _assign_spans_to_cues(
-                items, spans, lo, hi, last - first, ar_en_pos, first,
-                reaches_end=last >= n_ar)
-            rngs = _cue_display_ranges(items, spans, assign, ar_en_pos, lo, hi)
-            for i, (cue, _a, _b) in enumerate(items):
-                s0, s1 = rngs[i]
-                cue["text_en"] = _clean_cue_en(
-                    en_words[spans[s0][0]:spans[s1][1]])
-            continue
-
-        # Fallback (a slice the clause model cannot cover): exact-stop
-        # partition — each cue's English ends at the translation of its
-        # last recited Arabic word. Slice edges come from the gloss map
-        # (pos of first/last recited word), bounded by the phrase-expanded
-        # edges above; full-ayah runs span 0..n.
+        # Exact-stop partition (primary): each cue's English ends at the
+        # translation of its last recited Arabic word. Slice edges come
+        # from the gloss map (pos of first/last recited word), bounded by
+        # the phrase-expanded edges above; full-ayah runs span 0..n.
         exact = None
         if ar_en_pos is not None:
             elo = 0 if first == 0 else ar_en_pos[first]
@@ -2438,7 +2316,24 @@ def _qud_cue_english(segments: list[dict], texts_ar: dict,
             exact = _exact_partition(en_words, elo, ehi, items, ar_en_pos, first, last, n_ar)
             if exact is not None:
                 for (cue, _a, _b), (ca, cb) in zip(items, exact):
-                    cue["text_en"] = _clean_cue_en(en_words[ca:cb])
+                    cue["text_en"] = " ".join(en_words[ca:cb])
+                continue
+
+        # Fallback: complete clauses, advancing about every two cues. Cues
+        # reciting inside one clause share its translation instead of each
+        # getting a chopped proportional slice ("There is no deity" /
+        # "except You;").
+        spans = _clause_spans(en_words, lo, hi, min_spans=max(2, (k + 1) // 2))
+        while len(spans) > k:  # every phrase must be shown at least once
+            i = min(range(len(spans) - 1),
+                    key=lambda j: spans[j + 1][0] - spans[j][0])
+            spans[i:i + 2] = [(spans[i][0], spans[i + 1][1])]
+        assign = _assign_spans_to_cues(
+            items, spans, lo, hi, last - first, ar_en_pos, first,
+            reaches_end=last >= n_ar)
+        for i, (cue, _a, _b) in enumerate(items):
+            ca, cb = spans[assign[i]]
+            cue["text_en"] = " ".join(en_words[ca:cb])
 
 
 def _ar_to_en_pos(gloss: list[str], en_words: list[str],
@@ -2492,55 +2387,6 @@ def _ar_to_en_pos(gloss: list[str], en_words: list[str],
     out: list[int] = []; last = 0
     for a in assigned:
         a = max(last, min(int(a or 0), n_en - 1)); out.append(a); last = a
-    return out
-
-
-def _cue_display_ranges(items: list[tuple[dict, int, int]],
-                        spans: list[tuple[int, int]],
-                        assign: list[int],
-                        ar_en_pos: list[int] | None,
-                        lo: int, hi: int) -> list[tuple[int, int]]:
-    """Inclusive span-index range each cue must display.
-
-    `_assign_spans_to_cues` ends a cue's English at the clause containing its
-    LAST recited word, which is right for a cue inside one clause but loses
-    the translation of the words before it when the first cue of a run recites
-    across clauses — a fast repeat lump (50:45 words 1-8: "most knowing of
-    what they say, and you are not over them a tyrant.") showed only the
-    second clause, and 21:87's repeated passage hid its whole first sentence.
-    When the run's first cue's first word sits in an earlier span, that cue
-    displays the union of every span from there through its assigned end
-    (the spans partition the run's English contiguously, so the union is one
-    clean slice). Later cues in the run need no union: the assignment's
-    +1-per-cue staircase already guarantees the earlier span was shown.
-    The assigned end span is NOT extended by the last word's gloss: reordered
-    words ("قد" = "had", after "a warner") land mid-span and the span-0 guard
-    intentionally keeps a first cue from swallowing them. A rolling floor
-    keeps the displayed start from ever moving backwards on screen."""
-    if not items or not spans:
-        return []
-
-    def span_of(pos: int) -> int | None:
-        pos = min(max(int(pos), lo), hi - 1)
-        for s, (sa, sb) in enumerate(spans):
-            if sa <= pos < sb:
-                return s
-        return None
-
-    out: list[tuple[int, int]] = []
-    floor = 0
-    for i, (_cue, a, b) in enumerate(items):
-        idx = assign[i] if i < len(assign) else len(spans) - 1
-        s0 = s1 = idx
-        if (i == 0 and ar_en_pos is not None and b > a
-                and 0 <= a < len(ar_en_pos)):
-            p = span_of(ar_en_pos[a])
-            if p is not None:
-                s0 = min(s0, p)
-        s0 = max(0, min(s0, len(spans) - 1), floor)
-        s1 = max(s0, min(s1, len(spans) - 1))
-        out.append((s0, s1))
-        floor = s1
     return out
 
 
