@@ -119,3 +119,18 @@ def test_generate_button_becomes_the_progress_bar():
     assert "if generate:\n" in src
     assert "while carrier_mode() and not align_src_ready():" in src
     assert "on_progress=lambda p, stage:" in src
+
+
+def test_uploader_does_not_advertise_streamlits_fallback_limit():
+    """Streamlit prints '16MB per file' from server.maxUploadSize, but that
+    cap only guards its fallback uploader — real picks stream straight to the
+    engine up to QCAP_MAX_MB. Keep the low cap (OOM backstop) and hide the
+    misleading caption in favor of the real limit."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(root, "frontend", "app.py"), encoding="utf-8-sig") as f:
+        src = f.read()
+    with open(os.path.join(root, ".streamlit", "config.toml"), encoding="utf-8") as f:
+        cfg = f.read()
+    assert "maxUploadSize = 16" in cfg
+    assert 'div[data-testid="stFileUploaderDropzoneInstructions"] > div > span:last-child' in src
+    assert "up to 400 MB" in src

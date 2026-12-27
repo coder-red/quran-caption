@@ -349,6 +349,18 @@ section[data-testid="stFileUploaderDropzone"] button {
 section[data-testid="stFileUploaderDropzone"] button:hover { background: var(--emerald-2); }
 div[data-testid="stFileUploaderDropzoneInstructions"] div { color: var(--text-dim); }
 div[data-testid="stFileUploaderDropzoneInstructions"] span { color: var(--text); }
+/* Streamlit's own uploader caption says "16MB per file" (server.maxUploadSize),
+   but that cap only protects its fallback uploader: real clips are intercepted
+   in the browser and streamed straight to the engine (/engine/media/*) up to
+   QCAP_MAX_MB. Hide the misleading text and show the real limit. */
+div[data-testid="stFileUploaderDropzoneInstructions"] > div > span:last-child {
+  display: none !important;
+}
+div[data-testid="stFileUploaderDropzoneInstructions"] > div::after {
+  content: "Video or audio · up to 400 MB · MP4, MOV, MKV, MP3, WAV, …";
+  color: var(--text-dim);
+  font-size: 0.82rem;
+}
 
 /* ---------- Buttons ---------- */
 .stButton > button, .stDownloadButton > button {
