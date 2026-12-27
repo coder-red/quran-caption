@@ -384,11 +384,13 @@ def test_qud_cues_carry_complete_translation_phrases():
 
 
 def test_reference_clip_style_shows_complete_clauses():
-    """21:87 under the exact-stop model (supersedes the held-clause design):
-    English stops at the translation of each cue's last Arabic word, cues
-    partition the translation exactly (concatenation == the ayah's English,
-    in order), and no cue is empty. Measured boundaries sit within 2 words
-    of the gloss-map target for the cue's last Arabic word."""
+    """21:87 under the Arabic-anchored clause model (2026-12-10; supersedes
+    exact-stop): each cue shows the COMPLETE English clause its Arabic
+    words belong to (held across cues inside one clause), every translation
+    word is shown in order, no cue is empty, and no multi-word cue stops
+    on a dangling function word. The English translates the Arabic text,
+    so it may run a clause ahead of the voice — it must never trail the
+    cue's last Arabic word by more than 2 gloss words."""
     from backend.segmenter import _ar_to_en_pos
     key = "21:87"
     ar = load_ayah_texts()[key].split()
@@ -402,16 +404,24 @@ def test_reference_clip_style_shows_complete_clauses():
     _qud_cue_english(cues, {key: " ".join(ar)}, {key: en})
     shown = [c["text_en"] for c in cues]
     assert all(t.strip() for t in shown), shown
-    en_words = en.split()
-    assert " ".join(shown).split() == en_words, shown
     assert shown[0].startswith("And [mention] the man"), shown
+    assert not any(_ends_dangling(t) for t in shown), shown
+    en_words = en.split()
+    covered, last_start = set(), 0
     gl = load_word_glosses()[key]
     pos = _ar_to_en_pos(gl, en_words, len(ar))
-    en_end = ar_cum = 0
+    ar_cum = 0
     for c in cues:
-        en_end += len(c["text_en"].split())
+        words = c["text_en"].split()
+        start = next(i for i in range(last_start, len(en_words) - len(words) + 1)
+                     if en_words[i:i + len(words)] == words)
+        assert start >= last_start, (start, c["text_en"])
+        last_start = start
+        covered.update(range(start, start + len(words)))
         ar_cum += len(c["text_ar"].split())
-        assert abs(en_end - (pos[ar_cum - 1] + 1)) <= 2, (c["text_ar"], c["text_en"])
+        assert pos[ar_cum - 1] <= start + len(words) + 2, (
+            c["text_ar"], c["text_en"], pos[ar_cum - 1])
+    assert covered == set(range(len(en_words))), shown
 
 
 if __name__ == "__main__":
