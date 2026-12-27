@@ -14,6 +14,7 @@ raises `QudUnavailable` so the caller can fall back to Groq.
 import json
 import os
 import time
+import uuid
 from typing import Callable, Optional
 
 from backend.config import (
@@ -54,6 +55,61 @@ class QudUnavailable(RuntimeError):
         super().__init__(message)
         self.transient = transient
         self.retry_after = retry_after
+
+
+class _MultipartBody:
+    """Streaming multipart/form-data body backed by a file on disk.
+
+    requests' `files=` upload path reads the whole file (`fp.read()`) and
+    builds the multipart body as one bytes object — roughly TWICE the file
+    size resident in RAM. On the 512 MB free host the align of a large
+    source (a long recitation uploaded raw, or any clip the browser does
+    not shrink to the Opus soundtrack) OOM-killed the instance during the
+    QUD upload (measured: a 116 MB MP3 added 232 MB RSS).
+
+    This iterable re-opens and reads the file in fixed-size chunks, and
+    defines `__len__` so requests/urllib3 send one Content-Length frame
+    instead of buffering or chunking the transfer.
+    """
+
+    def __init__(self, fields: dict, file_field: str, filename: str,
+                 content_type: str, path: str,
+                 chunk_size: int = 256 * 1024):
+        boundary = uuid.uuid4().hex
+        head = []
+        for key, value in fields.items():
+            head.append(
+                (f"--{boundary}\r\n"
+                 f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+                 f"{value}\r\n").encode("utf-8")
+            )
+        safe_name = (filename or "audio.wav").replace('"', "_")
+        head.append(
+            (f"--{boundary}\r\n"
+             f'Content-Disposition: form-data; name="{file_field}"; '
+             f'filename="{safe_name}"\r\n'
+             f"Content-Type: {content_type}\r\n\r\n").encode("utf-8")
+        )
+        self._prefix = b"".join(head)
+        self._suffix = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        self._path = path
+        self._chunk_size = chunk_size
+        self.content_type = f"multipart/form-data; boundary={boundary}"
+        self._length = (len(self._prefix) + os.path.getsize(path)
+                        + len(self._suffix))
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __iter__(self):
+        yield self._prefix
+        with open(self._path, "rb") as fh:
+            while True:
+                chunk = fh.read(self._chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        yield self._suffix
 
 
 class QudProvider(ASRProvider):
@@ -106,18 +162,24 @@ class QudProvider(ASRProvider):
             "riwayah": self.riwayah,
         }
         name = os.path.basename(audio_path) or "audio.wav"
+        # The upload is the original source (Ogg soundtrack, MP3, MP4, …),
+        # not necessarily a WAV: label it by extension.
+        _mime = {".mp3": "audio/mpeg", ".ogg": "audio/ogg",
+                 ".opus": "audio/ogg", ".m4a": "audio/mp4",
+                 ".mp4": "video/mp4", ".wav": "audio/wav"}.get(
+                     os.path.splitext(name)[1].lower(), "audio/wav")
+        body = _MultipartBody(data, "audio", name, _mime, audio_path)
         try:
-            with open(audio_path, "rb") as fh:
-                resp = requests.post(
-                    self.url + "/align/audio/stream",
-                    files={"audio": (name, fh, "audio/wav")},
-                    data=data,
-                    stream=True,
-                    # The connect value doubles as urllib3's write timeout while
-                    # the body is sent; 10 s aborted a 15.6 MB WAV upload on a
-                    # slow uplink before the server had read it.
-                    timeout=(60, self.timeout),
-                )
+            resp = requests.post(
+                self.url + "/align/audio/stream",
+                data=body,
+                headers={"Content-Type": body.content_type},
+                stream=True,
+                # The connect value doubles as urllib3's write timeout while
+                # the body is sent; 10 s aborted a 15.6 MB WAV upload on a
+                # slow uplink before the server had read it.
+                timeout=(60, self.timeout),
+            )
         except requests.RequestException as exc:
             raise QudUnavailable(f"QUD request failed: {exc}", transient=True) from exc
 
